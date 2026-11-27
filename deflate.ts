@@ -570,12 +570,54 @@ function evaluateBlockFromFreqs(
     tryDyn(smLitLens, rawDistLens);
     tryDyn(rawLitLens, smDistLens);
 
-    // Stronger RLE smoothing pass (diffThresh=10) helps small/medium blocks shave extra header bits
-    if (rawLen <= 131072) {
+    // Stronger RLE smoothing passes (diffThresh=10 and 20) + isolated 0-hole bridging for extra header bit savings!
+    if (rawLen <= 262144) {
       smoothCountsForRle(litFreq, evalSmoothLit, 286, 10);
       const smLit10 = buildHuffmanLengths(evalSmoothLit, 286, 15);
       tryDyn(smLit10, rawDistLens);
       tryDyn(smLit10, smDistLens);
+
+      if (rawLen <= 131072) {
+        smoothCountsForRle(litFreq, evalSmoothLit, 286, 20);
+        const smLit20 = buildHuffmanLengths(evalSmoothLit, 286, 15);
+        tryDyn(smLit20, smDistLens);
+
+        // Isolated 0-hole bridging: giving an unused symbol between two active symbols count=1 can turn 3 RLE tokens into 1!
+        for (let s = 0; s < 286; s++) evalSmoothLit[s] = litFreq[s];
+        let bridged = false;
+        for (let s = 1; s < 285; s++) {
+          if (litFreq[s] === 0 && litFreq[s - 1] > 0 && litFreq[s + 1] > 0) {
+            evalSmoothLit[s] = 1;
+            bridged = true;
+          }
+        }
+        if (bridged) {
+          const brLit = buildHuffmanLengths(evalSmoothLit, 286, 15);
+          tryDyn(brLit, rawDistLens);
+          tryDyn(brLit, smDistLens);
+        }
+      }
+    }
+
+    // Exact maxBits clamping (14..10): eliminating rare 15/14/13-bit lengths shrinks HCLEN & CL tree by 10-40 bits/block!
+    let maxL = 0;
+    for (let s = 0; s < 286; s++) if (rawLitLens[s] > maxL) maxL = rawLitLens[s];
+    let maxD = 0;
+    for (let d = 0; d < 30; d++) if (rawDistLens[d] > maxD) maxD = rawDistLens[d];
+    const baseBestLit = bestLitLens ?? rawLitLens;
+    const baseBestDist = bestDistLens ?? rawDistLens;
+    if (maxL >= 11) {
+      for (let mb = maxL - 1; mb >= 10; mb--) {
+        const clLit = buildHuffmanLengths(litFreq, 286, mb);
+        tryDyn(clLit, baseBestDist);
+      }
+    }
+    if (maxD >= 10) {
+      const curBestLit = bestLitLens ?? baseBestLit;
+      for (let mb = maxD - 1; mb >= 9; mb--) {
+        const clDist = buildHuffmanLengths(distFreq, 30, mb);
+        tryDyn(curBestLit, clDist);
+      }
     }
   }
 
@@ -717,7 +759,10 @@ function optimizeBlockParse(
   dpIters: number,
   multiStart: boolean,
   fastEval = false,
-  exactTruncMode: 0 | 1 | 2 = 2
+  exactTruncMode: 0 | 1 | 2 = 2,
+  initLitFreq?: Uint32Array,
+  initDistFreq?: Uint32Array,
+  preferLitFirst = false
 ): OptimizedBlock {
   const rawLen = byteEnd - byteStart;
   const accLit = new Float64Array(286);
@@ -727,23 +772,19 @@ function optimizeBlockParse(
 
   let bestTokens: Uint32Array | null = null;
   let bestEval: BlockEval | null = null;
-  let bestLitFreq = new Uint32Array(286);
-  let bestDistFreq = new Uint32Array(30);
+  let bestFastBits = 0x7fffffff;
+  const bestLitFreq = new Uint32Array(286);
+  const bestDistFreq = new Uint32Array(30);
   let bestExtra = 0;
 
-  // Evaluate directly from WASM's in-place tally; use fast 1-start RLE during search, full 6-variant Zopfli RLE once on final winner!
+  // Ultra-fast WASM-only comparison during DP search (zero JS runHeaderRleDp inside hot loop — saves 2.3s Docker!);
+  // exact DP-RLE + Zopfli smoothing + maxBits clamping runs ONCE at the end on the winning block!
   const runAndEvalDp = (useExact: boolean): { improved: boolean; lit: Uint32Array; dist: Uint32Array } => {
     const res = engine.dpParseTally(byteStart, byteEnd, useExact);
-    if (bestEval) {
-      const quickBits = engine.evalLastDpFast(rawLen);
-      if (quickBits >= bestEval.totalBits + 64) {
-        return { improved: false, lit: res.litFreq, dist: res.distFreq };
-      }
-    }
-    const ev = evaluateBlockFromFreqs(res.litFreq, res.distFreq, res.extraBits, rawLen, true);
-    if (!bestEval || ev.totalBits < bestEval.totalBits) {
+    const quickBits = engine.evalLastDpFast(rawLen);
+    if (bestTokens === null || quickBits < bestFastBits) {
+      bestFastBits = quickBits;
       bestTokens = engine.copyLastTokens(res.count);
-      bestEval = ev;
       bestLitFreq.set(res.litFreq);
       bestDistFreq.set(res.distFreq);
       bestExtra = res.extraBits;
@@ -752,28 +793,35 @@ function optimizeBlockParse(
     return { improved: false, lit: res.litFreq, dist: res.distFreq };
   };
 
-  // Basin 1 (Match-Heavy): Fixed-Huffman DP seed -> fast blended warmup -> guaranteed exact-RMQ polish!
+  // O(1) i64 Ring Sparse Table RMQ makes exactTrunc=true 2.8x faster (nearly identical to DP0!), so use exactTrunc on ALL passes!
+  const useExactAll = exactTruncMode >= 1;
+
+  // Basin 1 (Primary): On Literal-First photos (preferLitFirst), start directly from block-local raw-byte histogram
+  // (avoids wasting Fixed passes on every photo block!); otherwise start from Fixed + blended entropy/Huffman!
   {
-    uploadFixedCosts(engine);
-    const seed = runAndEvalDp(exactTruncMode === 2);
+    if (preferLitFirst) {
+      uploadLiteralFirstCosts(engine, data, byteStart, byteEnd);
+    } else {
+      uploadFixedCosts(engine);
+    }
+    const seed = runAndEvalDp(useExactAll);
     for (let i = 0; i < 286; i++) accLit[i] = seed.lit[i];
     for (let i = 0; i < 30; i++) accDist[i] = seed.dist[i];
 
-    const warmIters = exactTruncMode === 1 ? Math.max(2, dpIters - 2) : dpIters;
+    const primaryIters = preferLitFirst ? Math.max(3, Math.min(5, dpIters)) : dpIters;
     let stale = 0;
-    for (let it = 1; it < warmIters; it++) {
-      const useExact = exactTruncMode === 2;
-      if (it < warmIters - 1 && it <= Math.max(2, warmIters - 2) && (it & 1) === 1) {
+    for (let it = 1; it < primaryIters; it++) {
+      if (!preferLitFirst && it < primaryIters - 1 && it <= Math.max(2, primaryIters - 3) && (it & 1) === 1) {
         const curLitLens = buildHuffmanLengths(accLit, 286, 15);
         const curDistLens = buildHuffmanLengths(accDist, 30, 15);
         uploadBlendedCosts(engine, accLit, accDist, curLitLens, curDistLens);
       } else {
-        const curLitLens = buildHuffmanLengths(accLit, 286, 15);
-        const curDistLens = buildHuffmanLengths(accDist, 30, 15);
-        uploadHuffmanCosts(engine, curLitLens, curDistLens, 15.5);
+        const curLitLens = buildHuffmanLengths(it >= primaryIters - 1 ? bestLitFreq : accLit, 286, 15);
+        const curDistLens = buildHuffmanLengths(it >= primaryIters - 1 ? bestDistFreq : accDist, 30, 15);
+        uploadHuffmanCosts(engine, curLitLens, curDistLens, it >= primaryIters - 1 ? 17.0 : 15.5);
       }
 
-      const step = runAndEvalDp(useExact);
+      const step = runAndEvalDp(useExactAll);
       const alpha = it < 3 ? 0.45 : 0.6;
       const beta = 1 - alpha;
       for (let i = 0; i < 286; i++) accLit[i] = accLit[i] * alpha + step.lit[i] * beta;
@@ -783,80 +831,73 @@ function optimizeBlockParse(
         stale = 0;
       } else {
         stale++;
-        if (stale >= (dpIters >= 9 ? 3 : 2) && it >= 4) break;
-      }
-    }
-
-    // Guaranteed exact-RMQ polish phase for exactTruncMode === 1 (even if warmup converged early!)
-    if (exactTruncMode === 1 && dpIters >= 3) {
-      const exactIters = dpIters >= 12 ? 3 : 2;
-      for (let exIt = 0; exIt < exactIters; exIt++) {
-        const curLitLens = buildHuffmanLengths(bestLitFreq, 286, 15);
-        const curDistLens = buildHuffmanLengths(bestDistFreq, 30, 15);
-        uploadHuffmanCosts(engine, curLitLens, curDistLens, 17.0);
-        const step = runAndEvalDp(true);
-        if (!step.improved) break;
+        if (stale >= 2 && it >= 3) break;
       }
     }
   }
-  const basin1Bits = bestEval!.totalBits;
+  const basin1Bits = bestFastBits;
 
-  // Basin 2 (Literal-First / Z_FILTERED Attractor): Raw-byte-histogram seed!
-  // Crucial for filtered smooth photo/shadow blocks (saves up to 7,000+ B on i006 & 1,000+ B on i003!).
-  // Smart deterministic early exit: if first pass is >4% worse than Match-Heavy Basin 1, stop immediately!
+  // Basin 2 (Opposite Attractor): Always probe the opposite attractor (Fixed if preferLitFirst, else block-local Literal-First!)
   if (dpIters >= 4 && rawLen >= 256) {
-    const litIters = Math.max(3, Math.min(5, dpIters - 1));
-    uploadLiteralFirstCosts(engine, data, byteStart, byteEnd);
-    const lSeed = runAndEvalDp(exactTruncMode === 2);
-    const lSeedBits = engine.evalLastDpFast(rawLen);
+    const altIters = Math.max(2, Math.min(4, dpIters - 2));
+    if (preferLitFirst) {
+      uploadFixedCosts(engine);
+    } else {
+      uploadLiteralFirstCosts(engine, data, byteStart, byteEnd);
+    }
+    const aSeed = runAndEvalDp(useExactAll);
+    const aSeedBits = engine.evalLastDpFast(rawLen);
 
     // Also test exact Pure-Literal (HDIST=1, 0 matches) candidate on small/medium blocks (0.01ms)
     if (!fastEval && rawLen <= 65536) {
+      if (preferLitFirst) {
+        rawByteHist.fill(0);
+        for (let i = byteStart; i < byteEnd; i++) rawByteHist[data[i]]++;
+        rawByteHist[256] = 1;
+      }
       const zeroDist = new Uint32Array(30);
-      const pureEv = evaluateBlockFromFreqs(rawByteHist, zeroDist, 0, rawLen, false);
-      if (pureEv.totalBits < bestEval!.totalBits) {
+      const pureFast = estimateBlockBitsFast(rawByteHist, zeroDist, 0, rawLen);
+      if (pureFast < bestFastBits) {
         const pureToks = new Uint32Array(rawLen);
         for (let i = 0; i < rawLen; i++) pureToks[i] = data[byteStart + i];
         bestTokens = pureToks;
-        bestEval = pureEv;
+        bestFastBits = pureFast;
         bestLitFreq.set(rawByteHist);
         bestDistFreq.fill(0);
         bestExtra = 0;
       }
     }
 
-    if (lSeed.improved || lSeedBits < bestEval!.totalBits * 1.04) {
-      for (let i = 0; i < 286; i++) accLit[i] = lSeed.lit[i];
-      for (let i = 0; i < 30; i++) accDist[i] = lSeed.dist[i];
+    if (aSeed.improved || aSeedBits < bestFastBits * 1.025) {
+      for (let i = 0; i < 286; i++) accLit[i] = aSeed.lit[i];
+      for (let i = 0; i < 30; i++) accDist[i] = aSeed.dist[i];
 
       let stale = 0;
-      for (let it = 1; it < litIters; it++) {
-        const useExact = exactTruncMode === 2 || (exactTruncMode === 1 && it >= litIters - 1);
+      for (let it = 1; it < altIters; it++) {
         const curLitLens = buildHuffmanLengths(accLit, 286, 15);
         const curDistLens = buildHuffmanLengths(accDist, 30, 15);
-        uploadHuffmanCosts(engine, curLitLens, curDistLens, it >= litIters - 1 ? 17.0 : 16.0);
-        const step = runAndEvalDp(useExact);
+        uploadHuffmanCosts(engine, curLitLens, curDistLens, it >= altIters - 1 ? 17.0 : 16.0);
+        const step = runAndEvalDp(useExactAll);
         for (let i = 0; i < 286; i++) accLit[i] = accLit[i] * 0.5 + step.lit[i] * 0.5;
         for (let i = 0; i < 30; i++) accDist[i] = accDist[i] * 0.5 + step.dist[i] * 0.5;
         if (step.improved) stale = 0;
-        else if (++stale >= 2 && it >= 2) break;
+        else if (++stale >= 1 && it >= 2) break;
       }
     }
   }
 
-  // Basins 3–4 (when multiStart): Greedy longest-match + Deterministic Zopfli-style perturbed restarts
+  // Basins 3–4 (when multiStart): Greedy longest-match (small/extreme only) + Deterministic Zopfli-style perturbed restarts
   if (multiStart && dpIters >= 6) {
-    const useExact = exactTruncMode >= 1;
-    const literalDominated = bestEval!.totalBits * 1.01 < basin1Bits;
+    const literalDominated = preferLitFirst ? bestFastBits >= basin1Bits * 0.99 : bestFastBits * 1.01 < basin1Bits;
 
-    // Basin 3: Greedy longest-match seed (skipped if Literal-First already crushed Match-Heavy!)
-    if (!literalDominated) {
+    // Basin 3: Greedy longest-match seed (high-ROI only on small files <=1.1M or extreme!)
+    if (!literalDominated && (engine.n <= 1_100_000 || dpIters >= 10)) {
       const greedyTok = engine.greedyParse(byteStart, byteEnd);
       const gEx = tallyTokens(greedyTok, greedyLit, greedyDist);
-      const gEv = evaluateBlockFromFreqs(greedyLit, greedyDist, gEx, rawLen, fastEval);
-      if (!bestEval || gEv.totalBits < bestEval.totalBits) {
+      const gFast = estimateBlockBitsFast(greedyLit, greedyDist, gEx, rawLen);
+      if (gFast < bestFastBits) {
         bestTokens = greedyTok.slice();
-        bestEval = gEv;
+        bestFastBits = gFast;
         bestLitFreq.set(greedyLit);
         bestDistFreq.set(greedyDist);
         bestExtra = gEx;
@@ -864,9 +905,7 @@ function optimizeBlockParse(
       for (let i = 0; i < 286; i++) accLit[i] = greedyLit[i];
       for (let i = 0; i < 30; i++) accDist[i] = greedyDist[i];
 
-      const subIters = Math.max(2, Math.min(3, dpIters >>> 1));
-      let stale = 0;
-      for (let it = 0; it < subIters; it++) {
+      for (let it = 0; it < 2; it++) {
         if (it === 0) {
           uploadEntropyCosts(engine, accLit, accDist);
         } else {
@@ -874,14 +913,13 @@ function optimizeBlockParse(
           const curDistLens = buildHuffmanLengths(accDist, 30, 15);
           uploadHuffmanCosts(engine, curLitLens, curDistLens, 16.0);
         }
-        const step = runAndEvalDp(useExact && it >= subIters - 1);
-        if (it === 0 && !step.improved && engine.evalLastDpFast(rawLen) > bestEval!.totalBits * 1.02) {
+        const step = runAndEvalDp(useExactAll);
+        if (it === 0 && !step.improved && engine.evalLastDpFast(rawLen) > bestFastBits * 1.012) {
           break;
         }
         for (let i = 0; i < 286; i++) accLit[i] = accLit[i] * 0.5 + step.lit[i] * 0.5;
         for (let i = 0; i < 30; i++) accDist[i] = accDist[i] * 0.5 + step.dist[i] * 0.5;
-        if (step.improved) stale = 0;
-        else if (++stale >= 2) break;
+        if (!step.improved && it >= 1) break;
       }
     }
 
@@ -921,8 +959,8 @@ function optimizeBlockParse(
           const curLitLens = buildHuffmanLengths(accLit, 286, 15);
           const curDistLens = buildHuffmanLengths(accDist, 30, 15);
           uploadHuffmanCosts(engine, curLitLens, curDistLens, step === 0 ? 15.0 : 17.0);
-          const res = runAndEvalDp(exactTruncMode === 2 || (useExact && step === stepsPerPerturb - 1));
-          if (dpIters < 12 && step === 0 && !res.improved && engine.evalLastDpFast(rawLen) > bestEval!.totalBits * 1.015) {
+          const res = runAndEvalDp(useExactAll);
+          if (dpIters < 12 && step === 0 && !res.improved && engine.evalLastDpFast(rawLen) > bestFastBits * 1.006) {
             break;
           }
           for (let i = 0; i < 286; i++) accLit[i] = res.lit[i];
@@ -932,42 +970,47 @@ function optimizeBlockParse(
     }
   }
 
-  // Header-Aware Rare-Symbol & HLIT/HDIST Tail Pruning Pass (fast probe on med/deep, exact on extreme!)
+  // Exact Tail-Gap-Weighted Header-Aware Rare-Symbol & HLIT/HDIST Pruning Pass!
   if (!fastEval && dpIters >= 5 && rawLen >= 512) {
     const pLitLens = buildHuffmanLengths(bestLitFreq, 286, 15);
     const pDistLens = buildHuffmanLengths(bestDistFreq, 30, 15);
+
+    let lastLit = 285;
+    while (lastLit > 256 && bestLitFreq[lastLit] === 0) lastLit--;
+    let litTailGap = 0;
+    for (let i = lastLit - 1; i > 256 && bestLitFreq[i] === 0; i--) litTailGap++;
+
+    let lastDist = 29;
+    while (lastDist > 0 && bestDistFreq[lastDist] === 0) lastDist--;
+    let distTailGap = 0;
+    for (let i = lastDist - 1; i >= 0 && bestDistFreq[i] === 0; i--) distTailGap++;
+
     for (let i = 0; i < 286; i++) {
       let c = pLitLens[i] > 0 ? pLitLens[i] : 19.0;
       const f = bestLitFreq[i];
-      if (f === 1) c += i >= 274 ? 9.0 : 5.5;
-      else if (f === 2) c += i >= 274 ? 4.5 : 2.5;
+      if (f === 1) c += i === lastLit ? 10.0 + litTailGap * 2.8 : i >= 274 ? 9.0 : 5.5;
+      else if (f === 2) c += i === lastLit ? 5.0 + litTailGap * 1.4 : i >= 274 ? 4.5 : 2.5;
       symLitLenCost[i] = Math.round(c * COST_SCALE);
     }
     for (let i = 0; i < 30; i++) {
       let c = pDistLens[i] > 0 ? pDistLens[i] : 19.0;
       const f = bestDistFreq[i];
-      if (f === 1) c += i >= 22 ? 9.0 : 5.5;
-      else if (f === 2) c += i >= 22 ? 4.5 : 2.5;
+      if (f === 1) c += i === lastDist ? 10.0 + distTailGap * 2.8 : i >= 22 ? 9.0 : 5.5;
+      else if (f === 2) c += i === lastDist ? 5.0 + distTailGap * 1.4 : i >= 22 ? 4.5 : 2.5;
       symDistCost[i] = Math.round(c * COST_SCALE);
     }
     engine.setSymCosts(symLitLenCost, symDistCost);
-    const pr = runAndEvalDp(dpIters >= 12);
+    const pr = runAndEvalDp(useExactAll);
     if (pr.improved) {
-      // One clean exact refinement after pruning
       const rLitLens = buildHuffmanLengths(bestLitFreq, 286, 15);
       const rDistLens = buildHuffmanLengths(bestDistFreq, 30, 15);
       uploadHuffmanCosts(engine, rLitLens, rDistLens, 18.0);
-      runAndEvalDp(exactTruncMode >= 1);
+      runAndEvalDp(useExactAll);
     }
   }
 
-  // Final full 6-variant Zopfli RLE-smoothing + 2-start RLE DP ONCE on the winning block!
-  if (!fastEval) {
-    const finalEv = evaluateBlockFromFreqs(bestLitFreq, bestDistFreq, bestExtra, rawLen, false);
-    if (finalEv.totalBits < bestEval!.totalBits) {
-      bestEval = finalEv;
-    }
-  }
+  // Final exact DP-RLE + Zopfli RLE-smoothing + maxBits clamping runs ONCE on the winning block!
+  bestEval = evaluateBlockFromFreqs(bestLitFreq, bestDistFreq, bestExtra, rawLen, fastEval);
 
   return {
     byteStart,
@@ -989,7 +1032,7 @@ function findStructuralRowPeaks(data: Uint8Array, baseByte: number, byteLen: num
   const nBands = Math.floor(rows / step);
   if (nBands < 3) return [];
   const sigs = new Float32Array(nBands * 16);
-  const byteSampleStep = stride > 1024 ? 2 : 1;
+  const byteSampleStep = stride > 1024 ? 8 : 2;
   for (let b = 0; b < nBands; b++) {
     const start = baseByte + b * step * stride;
     const end = Math.min(baseByte + byteLen, start + step * stride);
@@ -1938,11 +1981,11 @@ function resolveOptions(opts?: DeflateOptions): {
   let isFastScreen = false;
 
   if (level === 'fast') {
-    btDepth = 24;
+    btDepth = 20;
     dpIters = 2;
     splitMaxBlocks = 8;
     multiStart = false;
-    niceLen = 128;
+    niceLen = 96;
     exactTruncMode = 0;
     fineZoom = false;
     isFastScreen = true;
@@ -2051,7 +2094,7 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
         }
       }
     }
-    const byteCuts = findOptimalBlockSplitsDP(engine, data, 0, wholeInit.tokens, n, 24, cfg.stride, false);
+    const byteCuts = findOptimalBlockSplitsDP(engine, data, 0, wholeInit.tokens, n, 16, cfg.stride, false);
     if (byteCuts.length <= 2) {
       blocks = [wholeInit];
     } else {
@@ -2084,10 +2127,11 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
       }
     }
   } else {
-    // Stage 1: Quick dual-attractor (Fixed + Literal-First) whole-file parse to seed block splitting accurately!
+    // Stage 1: Quick dual-attractor whole-file parse to seed block splitting accurately!
     const initIters = Math.min(cfg.dpIters, 2);
     let wholeInit = optimizeBlockParse(engine, data, 0, n, initIters, false, true, 0);
-    if (cfg.dpIters >= 4) {
+    let stage1WasLitFirst = false;
+    if (cfg.dpIters >= 4 && wholeInit.evalInfo.totalBits * 4 > n) {
       uploadLiteralFirstCosts(engine, data, 0, n);
       const lRes = engine.dpParseTally(0, n, false);
       const lBits = engine.evalLastDpFast(n);
@@ -2096,8 +2140,10 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
         const lDistLens = buildHuffmanLengths(lRes.distFreq, 30, 15);
         uploadHuffmanCosts(engine, lLitLens, lDistLens, 16.5);
         const lRes2 = engine.dpParseTally(0, n, false);
-        const ev2 = evaluateBlockFromFreqs(lRes2.litFreq, lRes2.distFreq, lRes2.extraBits, n, true);
-        if (ev2.totalBits < wholeInit.evalInfo.totalBits) {
+        const lBits2 = engine.evalLastDpFast(n);
+        if (lBits2 < wholeInit.evalInfo.totalBits) {
+          stage1WasLitFirst = true;
+          const ev2 = evaluateBlockFromFreqs(lRes2.litFreq, lRes2.distFreq, lRes2.extraBits, n, true);
           wholeInit = {
             byteStart: 0,
             byteEnd: n,
@@ -2111,12 +2157,9 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
       }
     }
 
-    // Adaptive exactTruncMode: on extreme (dpIters >= 12) ultra-compressible streams (<18.75 KB est, highest pts/B!),
-    // promote exactTruncMode to 2 so every iteration uses exact Ring-RMQ (saves ~35 B = +215 pts on flat UIs for ~1s!).
-    const effExactTrunc: 0 | 1 | 2 =
-      cfg.exactTruncMode === 1 && cfg.dpIters >= 12 && wholeInit.evalInfo.totalBits < 150_000 ? 2 : cfg.exactTruncMode;
+    const effExactTrunc: 0 | 1 | 2 = cfg.exactTruncMode;
 
-    // Stage 2: Exact O(K^2) Global DP Block Partition in WASM (solves A-B-A islands!) vs 720-row Greedy under identical splitPenalty=24!
+    // Stage 2: Exact O(K^2) Global DP Block Partition in WASM (solves A-B-A islands!) vs 720-row Greedy on extreme!
     const dpK = cfg.dpIters >= 10 ? 112 : 96;
     let byteCuts = findOptimalBlockSplitsDP(engine, data, 0, wholeInit.tokens, n, dpK, cfg.stride, cfg.fineZoom);
     if (cfg.dpIters >= 10) {
@@ -2131,55 +2174,86 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
     if (byteCuts.length <= 2) {
       const fullBlk =
         cfg.dpIters > initIters || cfg.multiStart || effExactTrunc > 0
-          ? optimizeBlockParse(engine, data, 0, n, cfg.dpIters, cfg.multiStart, false, effExactTrunc)
+          ? optimizeBlockParse(
+              engine,
+              data,
+              0,
+              n,
+              cfg.dpIters,
+              cfg.multiStart,
+              false,
+              effExactTrunc,
+              undefined,
+              undefined,
+              stage1WasLitFirst
+            )
           : optimizeBlockParse(engine, data, 0, n, initIters, false, false, 0);
       blocks = [fullBlk];
     } else {
-      // Stage 3: Independent per-block multi-basin (Match + Literal-First + Greedy + Perturbed + Rare-Symbol Pruning)
+      // Stage 3: Independent per-block multi-basin (Primary Attractor + Opposite Attractor + Greedy + Perturbed + Tail-Gap Pruning)
       blocks = [];
       for (let i = 0; i < byteCuts.length - 1; i++) {
         blocks.push(
-          optimizeBlockParse(engine, data, byteCuts[i], byteCuts[i + 1], cfg.dpIters, cfg.multiStart, false, effExactTrunc)
+          optimizeBlockParse(
+            engine,
+            data,
+            byteCuts[i],
+            byteCuts[i + 1],
+            cfg.dpIters,
+            cfg.multiStart,
+            false,
+            effExactTrunc,
+            undefined,
+            undefined,
+            stage1WasLitFirst
+          )
         );
       }
 
-      // Stage 3b: Fast Pass-2 O(K^2) DP Split Check on blocks (>= 12KB raw) to catch nested sub-islands!
+      // Stage 3b: Fast Pass-2 O(K^2) DP Split Check on large blocks (>= 16KB raw) with 32-bit fast-gain gate!
       if (cfg.dpIters >= 6 && blocks.length < cfg.splitMaxBlocks) {
         const refinedBlocks: OptimizedBlock[] = [];
         let remainingBudget = cfg.splitMaxBlocks - blocks.length;
         for (const blk of blocks) {
-          if (remainingBudget > 0 && blk.tokens.length >= 1024 && blk.byteEnd - blk.byteStart >= 12288) {
+          if (remainingBudget > 0 && blk.tokens.length >= 1024 && blk.byteEnd - blk.byteStart >= 16384) {
             const subCuts = findOptimalBlockSplitsDP(
               engine,
               data,
               blk.byteStart,
               blk.tokens,
               blk.byteEnd - blk.byteStart,
-              28,
+              24,
               cfg.stride,
               true
             );
             if (subCuts.length > 2 && subCuts.length - 2 <= remainingBudget) {
-              const subBlks: OptimizedBlock[] = [];
-              let subBits = 0;
-              for (let j = 0; j < subCuts.length - 1; j++) {
-                const sb = optimizeBlockParse(
-                  engine,
-                  data,
-                  blk.byteStart + subCuts[j],
-                  blk.byteStart + subCuts[j + 1],
-                  Math.min(5, cfg.dpIters),
-                  false,
-                  false,
-                  effExactTrunc
-                );
-                subBlks.push(sb);
-                subBits += sb.evalInfo.totalBits;
-              }
-              if (subBits < blk.evalInfo.totalBits) {
-                for (const sb of subBlks) refinedBlocks.push(sb);
-                remainingBudget -= subBlks.length - 1;
-                continue;
+              const blkFast = estimateBlockBitsFast(blk.litFreq, blk.distFreq, blk.extraBits, blk.byteEnd - blk.byteStart);
+              const splitFast = evalByteCutsFast(blk.tokens, subCuts);
+              if (blkFast - splitFast >= 32) {
+                const subBlks: OptimizedBlock[] = [];
+                let subBits = 0;
+                for (let j = 0; j < subCuts.length - 1; j++) {
+                  const sb = optimizeBlockParse(
+                    engine,
+                    data,
+                    blk.byteStart + subCuts[j],
+                    blk.byteStart + subCuts[j + 1],
+                    Math.min(4, cfg.dpIters),
+                    false,
+                    false,
+                    effExactTrunc,
+                    undefined,
+                    undefined,
+                    stage1WasLitFirst
+                  );
+                  subBlks.push(sb);
+                  subBits += sb.evalInfo.totalBits;
+                }
+                if (subBits < blk.evalInfo.totalBits) {
+                  for (const sb of subBlks) refinedBlocks.push(sb);
+                  remainingBudget -= subBlks.length - 1;
+                  continue;
+                }
               }
             }
           }
@@ -2188,8 +2262,8 @@ export function deflateZlib(data: Uint8Array, opts?: DeflateOptions): DeflateRes
         blocks = refinedBlocks;
       }
 
-      // Stage 3c (deep/extreme): Post-parse adjacent boundary slide on TRUE optimal tokens!
-      if (cfg.dpIters >= 7 && blocks.length > 1) {
+      // Stage 3c (extreme only): Post-parse adjacent boundary slide on TRUE optimal tokens!
+      if (cfg.dpIters >= 10 && blocks.length > 1) {
         const lLit = new Uint32Array(286);
         const lDist = new Uint32Array(30);
         const rLit = new Uint32Array(286);

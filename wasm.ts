@@ -313,11 +313,14 @@ export class FuncBuilder {
   i64Eqz(): this { return this.op(OP.i64_eqz); }
   i64Eq(): this { return this.op(OP.i64_eq); }
   i64Ne(): this { return this.op(OP.i64_ne); }
+  i64LtU(): this { return this.op(OP.i64_lt_u); }
   i64Ctz(): this { return this.op(OP.i64_ctz); }
+  i64Or(): this { return this.op(OP.i64_or); }
   i64Xor(): this { return this.op(OP.i64_xor); }
   i64Add(): this { return this.op(OP.i64_add); }
   i64Sub(): this { return this.op(OP.i64_sub); }
   i64Mul(): this { return this.op(OP.i64_mul); }
+  i64Shl(): this { return this.op(OP.i64_shl); }
   i64ShrU(): this { return this.op(OP.i64_shr_u); }
 
   // Conversions

@@ -3737,11 +3737,13 @@ function fastPolishBandsLocal(
   strategy: number,
   stickyBytes: number,
   maxPasses: number = 2,
-  retestRuns: boolean = true
+  retestRuns: boolean = true,
+  runRetestLevel: number = level
 ): Uint8Array {
   const filters = filtersIn.slice();
   const raw = assembleFromAll5(all5, height, rowStride, filters);
   const baseOpts = { level, memLevel: 9, strategy };
+  const baseRunOpts = { level: runRetestLevel, memLevel: 9, strategy };
   const steps = [16, 8, 4, 2, 1];
 
   const extractRuns = (): Array<{ y0: number; y1: number; f: number }> => {
@@ -3845,7 +3847,9 @@ function fastPolishBandsLocal(
         const postEnd = Math.min(height, run.y1 + 10) * rowStride;
         const before = raw.subarray(Math.max(0, at - 32768), at);
         const opts =
-          before.length === 0 ? baseOpts : { level, memLevel: 9, strategy, dictionary: before };
+          before.length === 0
+            ? baseRunOpts
+            : { level: runRetestLevel, memLevel: 9, strategy, dictionary: before };
         const buf = new Uint8Array(postEnd - at);
         if (postEnd > end) buf.set(raw.subarray(end, postEnd), end - at);
 
@@ -4055,13 +4059,14 @@ export function generateFilterCandidates(
   }
 
   // 2. Duplicate-row Up hybrids on top of Filter 0 (crushes flat UI screenshots like i001 & i005!)
+  // Always emit dup-cl on ct3 even at budgetLevel=0 (~12ms!) so all palette candidates get dup-cl!
   const f0Vec = new Uint8Array(height);
   add(selectDupUpFromMask(ctx.isDup, height, f0Vec, 1), 'f0-dup1');
+  if (colorType === 3 || (budgetLevel >= 1 && bpp === 1)) {
+    add(selectDupClusters(all5, ctx.isDup, height, rowStride, 8), 'dup-cl');
+  }
   if (budgetLevel >= 1) {
     add(selectDupUpFromMask(ctx.isDup, height, f0Vec, 2), 'f0-dup2');
-    if (bpp === 1) {
-      add(selectDupClusters(all5, ctx.isDup, height, rowStride, 8), 'dup-cl');
-    }
   }
 
   // 3. WASM-computed classic & global-histogram entropy heuristics (already computed in < 15 ms!)
@@ -4072,27 +4077,27 @@ export function generateFilterCandidates(
     add(ctx.cumEntF, 'cum-ent');
   }
 
-  // 4. WASM-accelerated Multi-Band Viterbi DP (~10 ms in Docker!)
-  const lambdas = budgetLevel <= 1 ? [450] : [120, 450, 1600];
-  const vitList = selectViterbiWasm(ctx, height, rowStride, bpp, lambdas, null);
-  let vit450 = vitList[0];
-  for (let i = 0; i < vitList.length; i++) {
-    add(vitList[i], `viterbi-l${lambdas[i]}`);
-    if (lambdas[i] === 450) vit450 = vitList[i];
-  }
-
-  // 4b. WASM 32 KiB Sliding-Window LZ77 + Rolling-Bit-Cost Band Filter Selector (~30 ms/call in Docker!)
-  if (budgetLevel >= 1 && colorType !== 3) {
-    const lzDepth = budgetLevel >= 3 ? 8 : 4;
-    add(selectWasmLz(ctx, height, rowStride, bpp, 16, 200, lzDepth, null), 'wasm-lz-b16');
-    if (budgetLevel >= 3) {
-      add(selectWasmLz(ctx, height, rowStride, bpp, 1, 32, lzDepth, null), 'wasm-lz-r1-s32');
-      add(selectWasmLz(ctx, height, rowStride, bpp, 8, 96, lzDepth, null), 'wasm-lz-b8-s96');
+  // 4. WASM-accelerated Multi-Band Viterbi DP & 32K LZ77 (budgetLevel >= 3; band selectors dominate at budgetLevel <= 2!)
+  let vit450 = ctx.minSumF;
+  if (budgetLevel >= 3) {
+    const lambdas = [120, 450, 1600];
+    const vitList = selectViterbiWasm(ctx, height, rowStride, bpp, lambdas, null);
+    vit450 = vitList[0];
+    for (let i = 0; i < vitList.length; i++) {
+      add(vitList[i], `viterbi-l${lambdas[i]}`);
+      if (lambdas[i] === 450) vit450 = vitList[i];
+    }
+    if (colorType !== 3) {
+      add(selectWasmLz(ctx, height, rowStride, bpp, 16, 200, 8, null), 'wasm-lz-b16');
+      add(selectWasmLz(ctx, height, rowStride, bpp, 1, 32, 8, null), 'wasm-lz-r1-s32');
+      add(selectWasmLz(ctx, height, rowStride, bpp, 8, 96, 8, null), 'wasm-lz-b8-s96');
     }
   }
 
   // 5. Multi-Scale Exact zlib Brute + Fast 2-Sided Coarse-to-Fine Local Band Polishing!
   // Native C deflateRawSync runs at 1.0x native speed even inside Docker Node 22.
+  let macDefSize = Infinity;
+  let isPhotoFiltered = false;
   if (budgetLevel >= 1 && colorType !== 3) {
     const makeUniformSegs = (bandH: number): Array<[number, number]> => {
       const segs: Array<[number, number]> = [];
@@ -4100,7 +4105,38 @@ export function generateFilterCandidates(
       return segs;
     };
 
-    // 5a. 32-row sticky band brute + boundary refinement (wins rich UI screenshots like i002 -> 41,205 B!)
+    // 5a. High-stickiness level-6 macro-band selector + split-level (A=l5, B=l6) 2-sided polish (wins i003 & i008!)
+    // Also detects large Z_FILTERED-dominated photos (>=140KB at z4, like i006) so subsequent passes adapt cleanly!
+    const macroSticky = bpp === 1 ? 65 : 140;
+    const bMacRaw = selectSegmentZlibBrute(
+      all5,
+      height,
+      rowStride,
+      makeUniformSegs(36),
+      6,
+      zc.Z_DEFAULT_STRATEGY,
+      macroSticky
+    );
+    const bMacData = assembleFromAll5(all5, height, rowStride, bMacRaw);
+    const macD = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+    const macF = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_FILTERED }).length;
+    macDefSize = macD;
+    isPhotoFiltered = macF >= 140000 && macF + 800 < macD;
+    const bMacRef = fastPolishBandsLocal(
+      all5,
+      height,
+      rowStride,
+      bMacRaw,
+      isPhotoFiltered ? 4 : 5,
+      zc.Z_DEFAULT_STRATEGY,
+      bpp === 1 ? 20 : 140,
+      isPhotoFiltered ? 1 : 2,
+      !isPhotoFiltered,
+      isPhotoFiltered ? 4 : bpp === 1 ? 5 : 6
+    );
+    add(bMacRef, 'band-macro-ref');
+
+    // 5b. 32-row sticky band brute + boundary refinement (wins rich UI screenshots like i002!; 1 pass on bpp=1 / photo saves ~250ms!)
     const b32Raw = selectSegmentZlibBrute(
       all5,
       height,
@@ -4118,40 +4154,10 @@ export function generateFilterCandidates(
       4,
       zc.Z_DEFAULT_STRATEGY,
       32,
-      budgetLevel >= 2 ? 2 : 1,
+      budgetLevel >= 2 && bpp >= 2 && !isPhotoFiltered ? 2 : 1,
       16
     );
     add(b32Ref, 'band32-d-ref');
-
-    // 5b. High-stickiness level-6 macro-band selector + 2-sided run/boundary polish (wins i003 & i008!)
-    // On very large Z_FILTERED-dominated photos (>=140KB at z4, like i006), skip aggressive Z_DEFAULT run-flipping
-    // to save ~400ms and let band16-f-s12 preserve fine UI bands!
-    const macroSticky = bpp === 1 ? 65 : 140;
-    const bMacRaw = selectSegmentZlibBrute(
-      all5,
-      height,
-      rowStride,
-      makeUniformSegs(36),
-      6,
-      zc.Z_DEFAULT_STRATEGY,
-      macroSticky
-    );
-    const bMacData = assembleFromAll5(all5, height, rowStride, bMacRaw);
-    const macD = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
-    const macF = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_FILTERED }).length;
-    const isPhotoFiltered = macF >= 140000 && macF + 800 < macD;
-    const bMacRef = fastPolishBandsLocal(
-      all5,
-      height,
-      rowStride,
-      bMacRaw,
-      isPhotoFiltered ? 4 : bpp === 1 ? 5 : 6,
-      zc.Z_DEFAULT_STRATEGY,
-      bpp === 1 ? 20 : 140,
-      isPhotoFiltered ? 1 : 2,
-      !isPhotoFiltered
-    );
-    add(bMacRef, 'band-macro-ref');
 
     // 5c. Viterbi-segmented exact zlib brute (budgetLevel >= 3)
     if (budgetLevel >= 3) {
@@ -4189,34 +4195,32 @@ export function generateFilterCandidates(
       return segs;
     };
 
-    // 5d. 16-row Z_FILTERED band brute (level-6 sticky=12 -> wins photo-rich i006!) + fast polish (wins i007!)
-    const b16Flt12 = selectSegmentZlibBrute(
+    // 5d. Adaptive Z_FILTERED band brute:
+    // - Large Z_FILTERED photos (i006): 12-row level-5 sticky=16 + fast polish (-259 B on i006!)
+    // - Mixed/UI/alpha (i002, i007): 16-row level-5 sticky=12 + boundary refine (faster & wins i002/i007!)
+    const fltBandH = isPhotoFiltered ? 12 : 16;
+    const fltSticky = isPhotoFiltered ? 16 : 12;
+    const bFltRaw = selectSegmentZlibBrute(
       all5,
       height,
       rowStride,
-      makeUniformSegs(16),
-      6,
+      makeUniformSegs(fltBandH),
+      isPhotoFiltered ? 5 : bpp >= 2 ? 6 : 4,
       zc.Z_FILTERED,
-      12
+      fltSticky
     );
-    add(b16Flt12, 'band16-f-s12');
-    const b16Ref = refineBandBoundaries(
-      all5,
-      height,
-      rowStride,
-      b16Flt12,
-      4,
-      zc.Z_FILTERED,
-      16,
-      1,
-      12
-    );
-    add(b16Ref, 'band16-f-ref');
+    add(bFltRaw, 'band16-f-s12');
+    if (bpp >= 2) {
+      const bFltRef = isPhotoFiltered
+        ? fastPolishBandsLocal(all5, height, rowStride, bFltRaw, 4, zc.Z_FILTERED, fltSticky, 1, false)
+        : refineBandBoundaries(all5, height, rowStride, bFltRaw, 4, zc.Z_FILTERED, 16, 1, fltSticky);
+      add(bFltRef, 'band16-f-ref');
+    }
 
-    // 5e. 2-row context brute on ct0/grey (faster AND -133 B better on i004 than ctx4!)
-    if (colorType === 0 || budgetLevel >= 3) {
-      const ctx2 = selectContextRowBrute(all5, height, rowStride, 4, zc.Z_DEFAULT_STRATEGY, 2, 1);
-      add(ctx2, 'ctx4-brute-d');
+    // 5e. 1-row context brute on dense ct0/grey (fast ~180ms, beats ctx4 on i004; skip on small flat/UI ct0 like i008!)
+    if ((colorType === 0 && macDefSize >= 45000) || budgetLevel >= 3) {
+      const ctx1 = selectContextRowBrute(all5, height, rowStride, 4, zc.Z_DEFAULT_STRATEGY, 1, 1);
+      add(ctx1, 'ctx4-brute-d');
     }
 
     // 5f. Extra deep-search candidates (only at budgetLevel >= 3 to stay lean under 60s wall budget)
@@ -4301,26 +4305,29 @@ export function refineFiltersWithBitCosts(
   let bestFilters = baseFilters.slice();
   let bestData = assembleFromAll5(all5, height, rowStride, bestFilters);
 
-  // Measure both strategies once on baseData to pick the dominant verification strategy (cuts verify time ~2x!).
+  // Adaptive verification level: level 4 on large bpp>=3 streams (>=2MB, 40% faster!), level 5 on bpp<=2.
+  const vLvl = bestData.length >= 2_000_000 ? 4 : 5;
   const baseD = deflateRawSync(bestData, {
-    level: 6,
-    memLevel: 9,
+    level: vLvl,
+    memLevel: 8,
     strategy: zc.Z_DEFAULT_STRATEGY,
   }).length;
   const baseF = deflateRawSync(bestData, {
-    level: 6,
-    memLevel: 9,
+    level: vLvl,
+    memLevel: 8,
     strategy: zc.Z_FILTERED,
   }).length;
   const verifyMode = baseD + 120 < baseF ? 0 : baseF + 120 < baseD ? 1 : 2; // 0=def, 1=flt, 2=both
   const scoreData = (data: Uint8Array): number => {
     if (verifyMode === 0) {
-      return deflateRawSync(data, { level: 6, memLevel: 9, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+      return deflateRawSync(data, { level: vLvl, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
     }
     if (verifyMode === 1) {
-      return deflateRawSync(data, { level: 6, memLevel: 9, strategy: zc.Z_FILTERED }).length;
+      return deflateRawSync(data, { level: vLvl, memLevel: 8, strategy: zc.Z_FILTERED }).length;
     }
-    return quickZlibScore(data);
+    const d = deflateRawSync(data, { level: vLvl, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+    const f = deflateRawSync(data, { level: vLvl, memLevel: 8, strategy: zc.Z_FILTERED }).length;
+    return d <= f ? d : f;
   };
   let bestScore = baseD <= baseF ? baseD : baseF;
 
@@ -4353,17 +4360,16 @@ export function refineFiltersWithBitCosts(
 
     let improved = false;
 
-    // 1. Exact WASM 32 KiB LZ77 + real litCosts incremental selectors (~25 ms each in Docker!)
+    // 1. Exact WASM 32 KiB LZ77 + real litCosts incremental selector (~25 ms in Docker!)
     if (tryCandidate(selectWasmLz(ctx, height, rowStride, bpp, 1, 24, 4, curLitBits))) improved = true;
-    if (tryCandidate(selectWasmLz(ctx, height, rowStride, bpp, 8, 160, 4, curLitBits))) improved = true;
 
-    // 2. Exact WASM litBits-weighted Multi-Band Viterbi DP (3 penalty regimes, ~10 ms total!)
+    // 2. Exact WASM litBits-weighted Multi-Band Viterbi DP (2 penalty regimes, ~8 ms total!)
     const vitCands = selectViterbiWasm(
       ctx,
       height,
       rowStride,
       bpp,
-      [0, baseLambda, baseLambda * 4],
+      [baseLambda, baseLambda * 4],
       curLitBits
     );
     for (let i = 0; i < vitCands.length; i++) {
@@ -4371,32 +4377,26 @@ export function refineFiltersWithBitCosts(
     }
 
     // 3. 2-Sided WASM 32 KiB LZ77 + exact litCosts coordinate refinement (~30 ms each!)
-    if (baseSwitches <= 80) {
+    if (baseSwitches <= 40) {
       const wRef16 = runWasmLocalRefine(ctx, height, rowStride, bpp, bestFilters, 16, 2, 2, 4, curLitBits);
       if (tryCandidate(wRef16)) improved = true;
     }
     const wRef4 = runWasmLocalRefine(ctx, height, rowStride, bpp, bestFilters, 4, 2, 2, 4, curLitBits);
     if (tryCandidate(wRef4)) improved = true;
-    if (baseSwitches > 0 && pass === 0) {
+    if (baseSwitches > 12 && pass === 0) {
       const wRef1 = runWasmLocalRefine(ctx, height, rowStride, bpp, bestFilters, 1, 2, 2, 4, curLitBits);
       if (tryCandidate(wRef1)) improved = true;
     }
 
-    // 4. Coherent C zlib 4-row 2-sided polish (dominant strategy + compact filtered on mixed!) + fast local band polish / dup-cl
-    if (tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, 4, 2, 2, 3, domStrat))) {
+    // 4. Coherent C zlib 2-sided polish (step=4 on bpp=1 for i008/i004 precision, step=8 on large bpp>=3 for speed!)
+    const lStep = bestData.length >= 2_000_000 ? 8 : 4;
+    if (tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, lStep, 2, 2, 3, domStrat))) {
       improved = true;
-    }
-    if (domStrat !== zc.Z_FILTERED && baseSwitches > 0 && pass === 0) {
-      if (
-        tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, 4, 1, 1, 3, zc.Z_FILTERED))
-      ) {
-        improved = true;
-      }
     }
     if (baseSwitches >= 1 && baseSwitches <= 44) {
       if (
         tryCandidate(
-          fastPolishBandsLocal(all5, height, rowStride, bestFilters, 4, domStrat, 8, 1)
+          fastPolishBandsLocal(all5, height, rowStride, bestFilters, 4, domStrat, 8, 1, false)
         )
       ) {
         improved = true;

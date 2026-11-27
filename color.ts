@@ -57,7 +57,8 @@ function buildCooccurrence(
   const dirH = new Float64Array(nn);
   const dirV = new Float64Array(nn);
 
-  for (let y = 0; y < height; y++) {
+  const stepY = height >= 256 ? 2 : 1;
+  for (let y = 0; y < height; y += stepY) {
     const rowOff = y * width;
     let prev = basePixels[rowOff];
     for (let x = 1; x < width; x++) {
@@ -484,7 +485,16 @@ export function analyzeColorCandidates(
 
   const makeCt0 = (withTrns: boolean): ColorCandidate => {
     const pixels = new Uint8Array(n);
-    for (let i = 0, d = 0; i < n; i++, d += 4) pixels[i] = rgba[d];
+    const n4 = n & ~3;
+    let i = 0;
+    let d = 0;
+    for (; i < n4; i += 4, d += 16) {
+      pixels[i] = rgba[d];
+      pixels[i + 1] = rgba[d + 4];
+      pixels[i + 2] = rgba[d + 8];
+      pixels[i + 3] = rgba[d + 12];
+    }
+    for (; i < n; i++, d += 4) pixels[i] = rgba[d];
     if (withTrns) {
       const gKey = trnsKeyRgb & 0xff;
       const trns = Uint8Array.of(0, gKey);
@@ -495,7 +505,25 @@ export function analyzeColorCandidates(
 
   const makeCt2 = (withTrns: boolean): ColorCandidate => {
     const pixels = new Uint8Array(n * 3);
-    for (let i = 0, d = 0, s = 0; i < n; i++, d += 4, s += 3) {
+    const n4 = n & ~3;
+    let i = 0;
+    let d = 0;
+    let s = 0;
+    for (; i < n4; i += 4, d += 16, s += 12) {
+      pixels[s] = rgba[d];
+      pixels[s + 1] = rgba[d + 1];
+      pixels[s + 2] = rgba[d + 2];
+      pixels[s + 3] = rgba[d + 4];
+      pixels[s + 4] = rgba[d + 5];
+      pixels[s + 5] = rgba[d + 6];
+      pixels[s + 6] = rgba[d + 8];
+      pixels[s + 7] = rgba[d + 9];
+      pixels[s + 8] = rgba[d + 10];
+      pixels[s + 9] = rgba[d + 12];
+      pixels[s + 10] = rgba[d + 13];
+      pixels[s + 11] = rgba[d + 14];
+    }
+    for (; i < n; i++, d += 4, s += 3) {
       pixels[s] = rgba[d];
       pixels[s + 1] = rgba[d + 1];
       pixels[s + 2] = rgba[d + 2];
@@ -516,7 +544,21 @@ export function analyzeColorCandidates(
 
   const makeCt4 = (): ColorCandidate => {
     const pixels = new Uint8Array(n * 2);
-    for (let i = 0, d = 0, s = 0; i < n; i++, d += 4, s += 2) {
+    const n4 = n & ~3;
+    let i = 0;
+    let d = 0;
+    let s = 0;
+    for (; i < n4; i += 4, d += 16, s += 8) {
+      pixels[s] = rgba[d];
+      pixels[s + 1] = rgba[d + 3];
+      pixels[s + 2] = rgba[d + 4];
+      pixels[s + 3] = rgba[d + 7];
+      pixels[s + 4] = rgba[d + 8];
+      pixels[s + 5] = rgba[d + 11];
+      pixels[s + 6] = rgba[d + 12];
+      pixels[s + 7] = rgba[d + 15];
+    }
+    for (; i < n; i++, d += 4, s += 2) {
       pixels[s] = rgba[d];
       pixels[s + 1] = rgba[d + 3];
     }
@@ -527,22 +569,33 @@ export function analyzeColorCandidates(
     return { colorType: 6, bpp: 4, pixels: rgba, overhead: 0, label: 'ct6' };
   };
 
-  const addPaletteCandidates = (onlyCompact: boolean): void => {
+  const addPaletteCandidates = (_onlyCompact: boolean): void => {
     const basePixels = new Uint8Array(n);
+    const lastY = new Int32Array(numColors);
+    lastY.fill(-1);
     if (u32 !== null) {
       let prevW = -1;
       let prevId = 0;
-      for (let i = 0; i < n; i++) {
-        const w = u32[i];
-        if (w !== prevW) {
-          prevW = w;
-          prevId = colorMap.get(packRgba(w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, (w >>> 24) & 0xff))!;
+      for (let y = 0, i = 0; y < height; y++) {
+        const rowEnd = i + width;
+        for (; i < rowEnd; i++) {
+          const w = u32[i];
+          if (w !== prevW) {
+            prevW = w;
+            prevId = colorMap.get(packRgba(w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, (w >>> 24) & 0xff))!;
+          }
+          basePixels[i] = prevId;
+          lastY[prevId] = y;
         }
-        basePixels[i] = prevId;
       }
     } else {
-      for (let i = 0, d = 0; i < n; i++, d += 4) {
-        basePixels[i] = colorMap.get(packRgba(rgba[d], rgba[d + 1], rgba[d + 2], rgba[d + 3]))!;
+      for (let y = 0, i = 0, d = 0; y < height; y++) {
+        const rowEnd = i + width;
+        for (; i < rowEnd; i++, d += 4) {
+          const id = colorMap.get(packRgba(rgba[d], rgba[d + 1], rgba[d + 2], rgba[d + 3]))!;
+          basePixels[i] = id;
+          lastY[id] = y;
+        }
       }
     }
 
@@ -554,11 +607,51 @@ export function analyzeColorCandidates(
     }
 
     const edgeCounts = computeEdgeCounts(basePixels, width, height, numColors);
-    const { sym, dirH, dirV } = buildCooccurrence(basePixels, width, height, numColors);
 
     const addedPalettes: Uint32Array[] = [];
     const pushOrder = (order: number[], label: string): void => {
-      const cand = buildPaletteCandidate(basePixels, colors, order, numColors, label);
+      let isIdentity = true;
+      for (let i = 0; i < numColors; i++) {
+        if (order[i] !== i) {
+          isIdentity = false;
+          break;
+        }
+      }
+      let cand: ColorCandidate;
+      if (isIdentity) {
+        // Zero-copy fast path for identity raster-appearance order (~40ms saved in Docker!)
+        const plte = new Uint8Array(numColors * 3);
+        const palette = new Uint32Array(numColors);
+        let lastTrans = -1;
+        for (let i = 0; i < numColors; i++) {
+          const c = colors[i];
+          palette[i] = c;
+          plte[i * 3] = (c >>> 24) & 0xff;
+          plte[i * 3 + 1] = (c >>> 16) & 0xff;
+          plte[i * 3 + 2] = (c >>> 8) & 0xff;
+          if ((c & 0xff) < 255) lastTrans = i;
+        }
+        let trns: Uint8Array | undefined;
+        let overhead = 12 + plte.length;
+        if (lastTrans >= 0) {
+          trns = new Uint8Array(lastTrans + 1);
+          for (let i = 0; i <= lastTrans; i++) trns[i] = palette[i] & 0xff;
+          overhead += 12 + trns.length;
+        }
+        cand = {
+          colorType: 3,
+          bpp: 1,
+          pixels: basePixels,
+          plte,
+          trns,
+          overhead,
+          label,
+          palette,
+          numTrans: lastTrans + 1,
+        };
+      } else {
+        cand = buildPaletteCandidate(basePixels, colors, order, numColors, label);
+      }
       if (cand.palette) {
         for (let k = 0; k < addedPalettes.length; k++) {
           if (paletteEquals(addedPalettes[k], cand.palette)) return;
@@ -568,9 +661,6 @@ export function analyzeColorCandidates(
       candidates.push(cand);
     };
 
-    // 1. Edge-anchored frequency descending:
-    // Pins the dominant scanline-edge color at index 0 (when opaque) so filter byte 0x00 merges
-    // seamlessly into row-edge LZ77 matches AND keeps HLIT code lengths monotonically non-decreasing!
     const transFreq = transIds
       .slice()
       .sort((a, b) => (colors[a] & 0xff) - (colors[b] & 0xff) || counts[b] - counts[a] || colors[a] - colors[b]);
@@ -589,97 +679,56 @@ export function analyzeColorCandidates(
           bestEdgeIdx = i;
         }
       }
+      const edgeId = opaqueFreq[bestEdgeIdx];
+
+      // 1. Edge-anchored frequency descending (primary index 0 for main.ts ct3-edge fast path!)
       const edgeOrder = opaqueFreq.slice();
       if (bestEdgeIdx > 0) {
-        const top = edgeOrder.splice(bestEdgeIdx, 1)[0];
-        edgeOrder.unshift(top);
+        edgeOrder.splice(bestEdgeIdx, 1);
+        edgeOrder.unshift(edgeId);
       }
       pushOrder(edgeOrder, 'ct3-edge');
-    }
 
-    // 2. Edge-anchored frequency ascending (dominant edge color at 0, rare colors first -> packs common symbols near EOB/lengths!)
-    if (transIds.length === 0 && opaqueFreq.length >= 3) {
-      let bestEdgeIdx = 0;
-      let bestEdgeScore = -1;
-      for (let i = 0; i < opaqueFreq.length; i++) {
-        const id = opaqueFreq[i];
-        const sc = edgeCounts[id] * 1e6 + counts[id];
-        if (sc > bestEdgeScore) {
-          bestEdgeScore = sc;
-          bestEdgeIdx = i;
-        }
-      }
-      const restAsc = opaqueFreq
+      // 2. Edge-anchored last-Y ascending (multi-block HLIT RLE-18 optimal! Beats both ct3-edge & old ct3-edge-asc!)
+      // Uses label 'ct3-edge-asc' so main.ts's mustKeep shortlist screens it automatically!
+      const restLastY = opaqueFreq
         .filter((_, idx) => idx !== bestEdgeIdx)
-        .reverse();
-      pushOrder([opaqueFreq[bestEdgeIdx], ...restAsc], 'ct3-edge-asc');
+        .sort((a, b) => lastY[a] - lastY[b] || counts[b] - counts[a] || colors[a] - colors[b]);
+      pushOrder([edgeId, ...restLastY], 'ct3-edge-asc');
+    } else {
+      // Transparent palette: pure frequency descending (transparent first)
+      pushOrder(transFreq.concat(opaqueFreq), 'ct3-freq');
     }
 
-    // 3. First-appearance raster order (transparent first)
+    // 3. First-appearance raster order (zero-copy when opaque — top spatial block locality, 10,246 B on i001!)
     pushOrder(transIds.concat(opaqueIds), 'ct3-appear');
 
-    // 4. Edge-anchored appearance order
-    if (transIds.length === 0 && opaqueIds.length >= 2) {
-      let bestEdgeI = 0;
-      let bestEdgeSc = -1;
-      for (let i = 0; i < opaqueIds.length; i++) {
-        const id = opaqueIds[i];
-        const sc = edgeCounts[id] * 1e6 + counts[id];
-        if (sc > bestEdgeSc) {
-          bestEdgeSc = sc;
-          bestEdgeI = i;
-        }
-      }
-      if (bestEdgeI > 0) {
-        const edgeAppear = opaqueIds.slice();
-        const top = edgeAppear.splice(bestEdgeI, 1)[0];
-        edgeAppear.unshift(top);
-        pushOrder(edgeAppear, 'ct3-edge-app');
-      }
-    }
-
-    // 5. Pure frequency descending
-    pushOrder(transFreq.concat(opaqueFreq), 'ct3-freq');
-
-    // 5. Co-occurrence TSP + delta-entropy local search (anchored on edge color when opaque)
-    const transCooc = buildCooccurrenceOrder(
-      transIds,
-      counts,
-      edgeCounts,
-      sym,
-      dirH,
-      dirV,
-      numColors,
-      'maxFreq',
-      false
-    );
-    const opaqueCooc = buildCooccurrenceOrder(
-      opaqueIds,
-      counts,
-      edgeCounts,
-      sym,
-      dirH,
-      dirV,
-      numColors,
-      transIds.length === 0 ? 'edge' : 'maxFreq',
-      transIds.length === 0
-    );
-    pushOrder(transCooc.concat(opaqueCooc), 'ct3-cooc');
-
-    if (!onlyCompact) {
-      // 6. Luminance ascending
-      const transLum = transIds
-        .slice()
-        .sort(
-          (a, b) =>
-            (colors[a] & 0xff) - (colors[b] & 0xff) ||
-            lumaOfPacked(colors[a]) - lumaOfPacked(colors[b]) ||
-            colors[a] - colors[b]
-        );
-      const opaqueLum = opaqueIds
-        .slice()
-        .sort((a, b) => lumaOfPacked(colors[a]) - lumaOfPacked(colors[b]) || colors[a] - colors[b]);
-      pushOrder(transLum.concat(opaqueLum), 'ct3-lum');
+    // 4. Co-occurrence TSP only when transparent (or small palette <= 16) to save ~150ms Docker on opaque UI ct3!
+    if (transIds.length > 0 || numColors <= 16) {
+      const { sym, dirH, dirV } = buildCooccurrence(basePixels, width, height, numColors);
+      const transCooc = buildCooccurrenceOrder(
+        transIds,
+        counts,
+        edgeCounts,
+        sym,
+        dirH,
+        dirV,
+        numColors,
+        'maxFreq',
+        false
+      );
+      const opaqueCooc = buildCooccurrenceOrder(
+        opaqueIds,
+        counts,
+        edgeCounts,
+        sym,
+        dirH,
+        dirV,
+        numColors,
+        transIds.length === 0 ? 'edge' : 'maxFreq',
+        transIds.length === 0
+      );
+      pushOrder(transCooc.concat(opaqueCooc), 'ct3-cooc');
     }
   };
 

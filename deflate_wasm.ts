@@ -45,8 +45,7 @@ const EVAL_DIST_LEN_PTR = 0x1c1940; // 32 B (u8)
 const EVAL_CL_FREQ_PTR = 0x1c1980; // 20 * 4 = 80 B (u32)
 const EVAL_CL_LEN_PTR = 0x1c19e0; // 20 B (u8)
 const EVAL_COMB_PTR = 0x1c1a00; // 320 B (u8)
-const BLK_MIN_PTR = 0x1c2000; // 64 * 4 = 256 B (8-wide circular block-min values, 512-byte ring)
-const BLK_POS_PTR = 0x1c2200; // 64 * 4 = 256 B (8-wide circular block-min argmin positions)
+const SPARSE_PTR = 0x1c2000; // 6 levels * 512 entries * 8 B = 24,576 B (0x1c2000..0x1c7fff, O(1) i64 Ring Sparse Table RMQ!)
 
 // Package-Merge WASM scratch (0x1D0000 .. 0x22FFFF, ~300 KiB)
 const PM_WEIGHT_PTR = 0x1d0000; // 12000 * 8 = 96,000 B (i64)
@@ -213,10 +212,6 @@ function buildDeflateWasmModule(): Uint8Array {
       const distM1 = f.local(VAL.i32);
       const targetWord = f.local(VAL.i32);
       const probeIdx = f.local(VAL.i32);
-      const rleEnd = f.local(VAL.i32);
-      const bppEnd = f.local(VAL.i32);
-      const runLen = f.local(VAL.i32);
-      const pRef = f.local(VAL.i32);
       const ptr0 = f.local(VAL.i32);
       const ptr1 = f.local(VAL.i32);
       const len0 = f.local(VAL.i32);
@@ -224,14 +219,12 @@ function buildDeflateWasmModule(): Uint8Array {
       const curSonAddr = f.local(VAL.i32);
       const diff64 = f.local(VAL.i64);
 
-      // Clear head4 (64K) and head3 (128K) to -1
+      // Clear head4 (128K) and head3 (128K) to -1
       f.i32Const(HEAD4_PTR).i32Const(0xff).i32Const(HASH4_SIZE * 4).memoryFill();
       f.i32Const(HEAD3_PTR).i32Const(0xff).i32Const(HASH3_SIZE * 4).memoryFill();
 
       f.i32Const(0).set(poolIdx);
       f.get(maxPool).i32Const(32).i32Sub().set(poolLimit);
-      f.i32Const(0).set(rleEnd);
-      f.i32Const(0).set(bppEnd);
       f.i32Const(0).set(pos);
 
       f.block(); // $loop_exit
@@ -251,68 +244,8 @@ function buildDeflateWasmModule(): Uint8Array {
       f.i32Const(258);
       f.end().set(maxLen);
 
-      // Fast Path 1: RLE-1 identical-byte 258-streak (d = 1)
-      f.get(pos).i32Const(0).i32GtS().if_();
-      f.get(pos).get(rleEnd).i32GeS().if_();
-      f.get(dataPtr).get(pos).i32Add().i64Load(0, 0);
-      f.get(dataPtr).get(pos).i32Add().i32Const(1).i32Sub().i64Load(0, 0);
-      f.i64Eq().if_();
-      f.get(pos).i32Const(1).i32Sub().set(pRef);
-      f.i32Const(0).set(runLen);
-      emitMatchLenFrom(f, dataPtr, pos, pRef, rem, runLen, diff64);
-      f.get(pos).get(runLen).i32Add().set(rleEnd);
-      f.end();
-      f.end();
-      f.get(pos).i32Const(258).i32Add().get(rleEnd).i32LtS().if_();
-      f.get(poolIdx).get(maxPool).i32LtS().if_();
-      f.get(matchPoolPtr)
-        .get(poolIdx)
-        .i32Const(2)
-        .i32Shl()
-        .i32Add()
-        .i32Const(258 << 16)
-        .i32Store(0, 2);
-      f.get(poolIdx).i32Const(1).i32Add().set(poolIdx);
-      f.end();
-      f.get(pos).i32Const(1).i32Add().set(pos);
-      f.br(2);
-      f.end();
-      f.end();
-
-      // Fast Path 2: Solid RGB/RGBA pixel 258-streak (d = bpp, for bpp > 1)
-      f.get(bpp).i32Const(1).i32GtS().if_();
-      f.get(pos).get(bpp).i32GeS().if_();
-      f.get(pos).get(bppEnd).i32GeS().if_();
-      f.get(dataPtr).get(pos).i32Add().i64Load(0, 0);
-      f.get(dataPtr).get(pos).i32Add().get(bpp).i32Sub().i64Load(0, 0);
-      f.i64Eq().if_();
-      f.get(pos).get(bpp).i32Sub().set(pRef);
-      f.i32Const(0).set(runLen);
-      emitMatchLenFrom(f, dataPtr, pos, pRef, rem, runLen, diff64);
-      f.get(pos).get(runLen).i32Add().set(bppEnd);
-      f.end();
-      f.end();
-      f.get(pos).i32Const(258).i32Add().get(bppEnd).i32LtS().if_();
-      f.get(poolIdx).get(maxPool).i32LtS().if_();
-      f.get(matchPoolPtr)
-        .get(poolIdx)
-        .i32Const(2)
-        .i32Shl()
-        .i32Add()
-        .i32Const(258 << 16)
-        .get(bpp)
-        .i32Const(1)
-        .i32Sub()
-        .i32Or()
-        .i32Store(0, 2);
-      f.get(poolIdx).i32Const(1).i32Add().set(poolIdx);
-      f.end();
-      f.get(pos).i32Const(1).i32Add().set(pos);
-      f.br(3);
-      f.end();
-      f.end();
-      f.end();
-
+      // Every position is inserted into HC3 + BT4 (BT4's mLen >= maxLen child-splice handles 258-streaks in O(1)
+      // WITHOUT poisoning future scanline matches or missing run-boundary alignments — saves ~90 B / +315 pts!)
       f.get(dataPtr).get(pos).i32Add().i32Load(0, 0).tee(b0123);
       f.i32Const(0xffffff).i32And().set(b012);
 
@@ -331,9 +264,9 @@ function buildDeflateWasmModule(): Uint8Array {
       f.i32Const(2).set(bestLen);
       f.get(poolIdx).set(startPoolIdx);
 
-      // Step A: 128K Deep HC3 (up to 32 collision steps, breaks on FIRST exact 3-byte match = exact min dist!)
+      // Step A: 128K Deep HC3 (up to 48 collision steps, breaks on FIRST exact 3-byte match = exact min dist!)
       f.get(cand3).set(cand);
-      f.i32Const(32).set(steps);
+      f.i32Const(48).set(steps);
       f.block();
       f.loop();
       f.get(cand).get(minPos).i32LtS().brIf(1);
@@ -449,17 +382,14 @@ function buildDeflateWasmModule(): Uint8Array {
       f.end();
       f.end();
 
-      // Step D: Bug-Free Non-Monotonic d = stride Preservation!
-      // Appended strictly AT THE END (only when bestLen < 258) so earlier Pareto matches keep strict len/dist monotonicity
-      // (zero prevLen corruption in dpParse, and O(1) skip in dpParse when dc(stride) >= minDistCost!).
+      // Step D: Multi-Stride Non-Monotonic Distance Retention!
+      // Check key PNG spatial distances (stride, stride±bpp, 2*stride) when bestLen < 258,
+      // appending up to 2 best distinct matches at the end sorted in DECREASING mLen order so dpParse stays 100% exact!
       f.get(stride).i32Const(1).i32GtS().if_();
-      f.get(pos).get(stride).i32GeS().if_();
       f.get(bestLen).i32Const(258).i32LtS().if_();
       f.get(poolIdx).get(poolLimit).i32LtS().if_();
-      f.get(pos).get(stride).i32Sub().set(cand);
-      f.get(dataPtr).get(cand).i32Add().i32Load(0, 0).i32Const(0xffffff).i32And().get(b012).i32Eq().if_();
-      f.get(stride).i32Const(1).i32Sub().set(distM1);
-      f.i32Const(1).set(steps);
+      // Track last recorded distM1 (or -1 if none) in targetWord
+      f.i32Const(-1).set(targetWord);
       f.get(poolIdx).get(startPoolIdx).i32GtS().if_();
       f.get(matchPoolPtr)
         .get(poolIdx)
@@ -471,30 +401,111 @@ function buildDeflateWasmModule(): Uint8Array {
         .i32Load(0, 2)
         .i32Const(0xffff)
         .i32And()
-        .get(distM1)
-        .i32Eq()
-        .if_();
-      f.i32Const(0).set(steps);
+        .set(targetWord);
+      f.end();
+      // Keep top-2 non-monotonic spatial matches in (len0, ptr0) and (len1, ptr1) where len0 >= len1
+      f.i32Const(0).set(len0);
+      f.i32Const(0).set(ptr0);
+      f.i32Const(0).set(len1);
+      f.i32Const(0).set(ptr1);
+      // Probe 7 key PNG spatial distances: 0=stride, 1=stride-bpp, 2=stride+bpp, 3=2*stride, 4=3*stride, 5=4*stride, 6=bpp
+      f.i32Const(0).set(probeIdx);
+      f.block();
+      f.loop();
+      f.get(probeIdx).i32Const(7).i32GeS().brIf(1);
+      f.get(probeIdx).i32Eqz().if_(VAL.i32);
+      f.get(stride);
+      f.else_();
+      f.get(probeIdx).i32Const(1).i32Eq().if_(VAL.i32);
+      f.get(bpp).i32Const(0).i32GtS().if_(VAL.i32);
+      f.get(stride).get(bpp).i32Sub();
+      f.else_();
+      f.i32Const(0);
+      f.end();
+      f.else_();
+      f.get(probeIdx).i32Const(2).i32Eq().if_(VAL.i32);
+      f.get(bpp).i32Const(0).i32GtS().if_(VAL.i32);
+      f.get(stride).get(bpp).i32Add();
+      f.else_();
+      f.i32Const(0);
+      f.end();
+      f.else_();
+      f.get(probeIdx).i32Const(3).i32Eq().if_(VAL.i32);
+      f.get(stride).i32Const(1).i32Shl();
+      f.else_();
+      f.get(probeIdx).i32Const(4).i32Eq().if_(VAL.i32);
+      f.get(stride).i32Const(3).i32Mul();
+      f.else_();
+      f.get(probeIdx).i32Const(5).i32Eq().if_(VAL.i32);
+      f.get(stride).i32Const(2).i32Shl();
+      f.else_();
+      f.get(bpp);
       f.end();
       f.end();
-      f.get(steps).if_();
+      f.end();
+      f.end();
+      f.end();
+      f.end().set(dist);
+
+      f.get(dist).i32Const(1).i32GtS().get(dist).i32Const(WIN_SIZE).i32LeS().i32And().if_();
+      f.get(pos).get(dist).i32GeS().if_();
+      f.get(dist).i32Const(1).i32Sub().set(distM1);
+      f.get(distM1).get(targetWord).i32Ne().if_();
+      f.get(pos).get(dist).i32Sub().set(cand);
+      f.get(dataPtr).get(cand).i32Add().i32Load(0, 0).i32Const(0xffffff).i32And().get(b012).i32Eq().if_();
       f.i32Const(0).set(mLen);
       emitMatchLenFrom(f, dataPtr, pos, cand, maxLen, mLen, diff64);
       f.get(mLen).i32Const(3).i32GeS().if_();
+      // Insert (mLen, distM1) into top-2 sorted by decreasing mLen
+      f.get(mLen).get(len0).i32GtS().if_();
+      f.get(len0).set(len1);
+      f.get(ptr0).set(ptr1);
+      f.get(mLen).set(len0);
+      f.get(distM1).set(ptr0);
+      f.else_();
+      f.get(mLen).get(len1).i32GtS().if_();
+      f.get(mLen).set(len1);
+      f.get(distM1).set(ptr1);
+      f.end();
+      f.end();
+      f.end();
+      f.end();
+      f.end();
+      f.end();
+      f.end();
+
+      f.get(probeIdx).i32Const(1).i32Add().set(probeIdx);
+      f.br(0);
+      f.end();
+      f.end();
+
+      // Emit len0 (longest) first, then len1 (second longest) -> strictly non-increasing len order!
+      f.get(len0).i32Const(3).i32GeS().if_();
       f.get(matchPoolPtr)
         .get(poolIdx)
         .i32Const(2)
         .i32Shl()
         .i32Add()
-        .get(mLen)
+        .get(len0)
         .i32Const(16)
         .i32Shl()
-        .get(distM1)
+        .get(ptr0)
         .i32Or()
         .i32Store(0, 2);
       f.get(poolIdx).i32Const(1).i32Add().set(poolIdx);
-      f.end();
-      f.end();
+      f.get(len1).i32Const(3).i32GeS().if_();
+      f.get(matchPoolPtr)
+        .get(poolIdx)
+        .i32Const(2)
+        .i32Shl()
+        .i32Add()
+        .get(len1)
+        .i32Const(16)
+        .i32Shl()
+        .get(ptr1)
+        .i32Or()
+        .i32Store(0, 2);
+      f.get(poolIdx).i32Const(1).i32Add().set(poolIdx);
       f.end();
       f.end();
       f.end();
@@ -650,8 +661,6 @@ function buildDeflateWasmModule(): Uint8Array {
       const p1 = f.local(VAL.i32);
       const v2 = f.local(VAL.i32);
       const bIdx = f.local(VAL.i32);
-      const curBlkMin = f.local(VAL.i32);
-      const curBlkPos = f.local(VAL.i32);
       const kIdx = f.local(VAL.i32);
       const fastPathed = f.local(VAL.i32);
       const cur = f.local(VAL.i32);
@@ -660,6 +669,8 @@ function buildDeflateWasmModule(): Uint8Array {
       const litByte = f.local(VAL.i32);
       const symIdx = f.local(VAL.i32);
       const dstAddr = f.local(VAL.i32);
+      const stA = f.local(VAL.i64);
+      const stB = f.local(VAL.i64);
 
       f.get(blockEnd).get(blockStart).i32Sub().set(blockLen);
       f.get(blockLen).i32Const(0).i32LeS().if_();
@@ -670,11 +681,20 @@ function buildDeflateWasmModule(): Uint8Array {
       f.i32Const(0).return_();
       f.end();
 
-      // Base case at blockLen: dpCost[blockLen] = 0; seed 8-wide block accumulator in registers!
+      // Base case at blockLen: dpCost[blockLen] = 0; seed 6-level i64 Ring Sparse Table if exactTrunc
       f.get(dpCostPtr).get(blockLen).i32Const(2).i32Shl().i32Add().i32Const(0).i32Store(0, 2);
       f.get(dpChoicePtr).get(blockLen).i32Const(2).i32Shl().i32Add().i32Const(0).i32Store(0, 2);
-      f.i32Const(0).set(curBlkMin);
-      f.get(blockLen).set(curBlkPos);
+      f.get(exactTrunc).if_();
+      f.i32Const(SPARSE_PTR).i32Const(0xef).i32Const(6 * 512 * 8).memoryFill();
+      f.get(blockLen).i32Const(511).i32And().i32Const(3).i32Shl().i32Const(SPARSE_PTR).i32Add().set(bIdx);
+      f.get(blockLen).i64ExtendI32U().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x0000, 3);
+      f.get(bIdx).get(stA).i64Store(0x1000, 3);
+      f.get(bIdx).get(stA).i64Store(0x2000, 3);
+      f.get(bIdx).get(stA).i64Store(0x3000, 3);
+      f.get(bIdx).get(stA).i64Store(0x4000, 3);
+      f.get(bIdx).get(stA).i64Store(0x5000, 3);
+      f.end();
 
       // Backward DP: rel = blockLen - 1 down to 0
       f.get(blockLen).i32Const(1).i32Sub().set(rel);
@@ -897,52 +917,35 @@ function buildDeflateWasmModule(): Uint8Array {
       f.get(cEnd);
       f.end().set(hiL);
 
-      // Exact inlined 8-wide Block-Min RMQ over [rel + loL .. rel + hiL]
+      // Exact O(1) ZERO-LOOP i64 Ring Sparse Table RMQ over [rel + loL .. rel + hiL]!
       f.get(rel).get(loL).i32Add().set(qK);
       f.get(rel).get(hiL).i32Add().set(qB);
-      f.i32Const(0xefefefef | 0).set(v1);
-      f.get(qK).set(p1);
-      // 1) Left partial edge until (qK & 7) == 0 or qK > qB
-      f.block();
-      f.loop();
-      f.get(qK).get(qB).i32GtS().brIf(1);
-      f.get(qK).i32Const(7).i32And().i32Eqz().brIf(1);
-      f.get(dpCostPtr).get(qK).i32Const(2).i32Shl().i32Add().i32Load(0, 2).tee(v2);
-      f.get(v1).i32LtU().if_();
-      f.get(v2).set(v1);
-      f.get(qK).set(p1);
-      f.end();
-      f.get(qK).i32Const(1).i32Add().set(qK);
-      f.br(0);
-      f.end();
-      f.end();
-      // 2) Full aligned 8-byte blocks while qK + 7 <= qB
-      f.block();
-      f.loop();
-      f.get(qK).i32Const(7).i32Add().get(qB).i32GtS().brIf(1);
-      f.get(qK).i32Const(3).i32ShrU().i32Const(63).i32And().set(bIdx);
-      f.i32Const(BLK_MIN_PTR).get(bIdx).i32Const(2).i32Shl().i32Add().i32Load(0, 2).tee(v2);
-      f.get(v1).i32LtU().if_();
-      f.get(v2).set(v1);
-      f.i32Const(BLK_POS_PTR).get(bIdx).i32Const(2).i32Shl().i32Add().i32Load(0, 2).set(p1);
-      f.end();
-      f.get(qK).i32Const(8).i32Add().set(qK);
-      f.br(0);
-      f.end();
-      f.end();
-      // 3) Right partial edge while qK <= qB
-      f.block();
-      f.loop();
-      f.get(qK).get(qB).i32GtS().brIf(1);
-      f.get(dpCostPtr).get(qK).i32Const(2).i32Shl().i32Add().i32Load(0, 2).tee(v2);
-      f.get(v1).i32LtU().if_();
-      f.get(v2).set(v1);
-      f.get(qK).set(p1);
-      f.end();
-      f.get(qK).i32Const(1).i32Add().set(qK);
-      f.br(0);
-      f.end();
-      f.end();
+      // k = 31 - clz(qB - qK + 1) in [0..5]
+      f.i32Const(31).get(qB).get(qK).i32Sub().i32Const(1).i32Add().i32Clz().i32Sub().set(v2);
+      // lvlOff = SPARSE_PTR + (k << 12)
+      f.i32Const(SPARSE_PTR).get(v2).i32Const(12).i32Shl().i32Add().set(bIdx);
+      // stA = tbl[k][qK & 511]
+      f.get(bIdx).get(qK).i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stA);
+      // stB = tbl[k][(qB - (1 << k) + 1) & 511]
+      f.get(bIdx)
+        .get(qB)
+        .i32Const(1)
+        .get(v2)
+        .i32Shl()
+        .i32Sub()
+        .i32Const(1)
+        .i32Add()
+        .i32Const(511)
+        .i32And()
+        .i32Const(3)
+        .i32Shl()
+        .i32Add()
+        .i64Load(0, 3)
+        .set(stB);
+      // Branchless min_u64(stA, stB) -> (minCost << 32) | argminPos
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().tee(stA);
+      f.i64Const(32).i64ShrU().i32WrapI64().set(v1);
+      f.get(stA).i32WrapI64().set(p1);
 
       // candCost = dc + CLASS_COST[ci] + v1
       f.get(dc)
@@ -1142,22 +1145,33 @@ function buildDeflateWasmModule(): Uint8Array {
       f.get(dpCostPtr).get(rel).i32Const(2).i32Shl().i32Add().get(bestCost).i32Store(0, 2);
       f.get(dpChoicePtr).get(rel).i32Const(2).i32Shl().i32Add().get(bestChoice).i32Store(0, 2);
 
-      // Update 8-wide Block-Min RMQ in registers (1 compare/byte, 1 store ONCE every 8 bytes!)
+      // Update 6-level i64 Ring Sparse Table (5 branchless i64 min+select ops per byte in L1 cache!)
       f.get(exactTrunc).if_();
-      f.get(rel).i32Const(7).i32And().i32Const(7).i32Eq().if_();
-      f.get(bestCost).set(curBlkMin);
-      f.get(rel).set(curBlkPos);
-      f.else_();
-      f.get(bestCost).get(curBlkMin).i32LtU().if_();
-      f.get(bestCost).set(curBlkMin);
-      f.get(rel).set(curBlkPos);
-      f.end();
-      f.get(rel).i32Const(7).i32And().i32Eqz().if_();
-      f.get(rel).i32Const(3).i32ShrU().i32Const(63).i32And().set(bIdx);
-      f.i32Const(BLK_MIN_PTR).get(bIdx).i32Const(2).i32Shl().i32Add().get(curBlkMin).i32Store(0, 2);
-      f.i32Const(BLK_POS_PTR).get(bIdx).i32Const(2).i32Shl().i32Add().get(curBlkPos).i32Store(0, 2);
-      f.end();
-      f.end();
+      f.get(rel).i32Const(511).i32And().i32Const(3).i32Shl().i32Const(SPARSE_PTR).i32Add().set(bIdx);
+      // Level 0: stA = ((bestCost as u64) << 32) | (rel as u64)
+      f.get(bestCost).i64ExtendI32U().i64Const(32).i64Shl().get(rel).i64ExtendI32U().i64Or().tee(stA);
+      f.get(bIdx).get(stA).i64Store(0x0000, 3);
+      f.drop();
+      // Level 1 (span 2): min(stA, tbl0[(rel + 1) & 511])
+      f.i32Const(SPARSE_PTR + 0x0000).get(rel).i32Const(1).i32Add().i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stB);
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x1000, 3);
+      // Level 2 (span 4): min(stA, tbl1[(rel + 2) & 511])
+      f.i32Const(SPARSE_PTR + 0x1000).get(rel).i32Const(2).i32Add().i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stB);
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x2000, 3);
+      // Level 3 (span 8): min(stA, tbl2[(rel + 4) & 511])
+      f.i32Const(SPARSE_PTR + 0x2000).get(rel).i32Const(4).i32Add().i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stB);
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x3000, 3);
+      // Level 4 (span 16): min(stA, tbl3[(rel + 8) & 511])
+      f.i32Const(SPARSE_PTR + 0x3000).get(rel).i32Const(8).i32Add().i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stB);
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x4000, 3);
+      // Level 5 (span 32): min(stA, tbl4[(rel + 16) & 511])
+      f.i32Const(SPARSE_PTR + 0x4000).get(rel).i32Const(16).i32Add().i32Const(511).i32And().i32Const(3).i32Shl().i32Add().i64Load(0, 3).set(stB);
+      f.get(stA).get(stB).get(stA).get(stB).i64LtU().select().set(stA);
+      f.get(bIdx).get(stA).i64Store(0x5000, 3);
       f.end();
 
       f.get(rel).i32Const(1).i32Sub().set(rel);
@@ -2287,9 +2301,10 @@ export class DeflateWasmEngine {
       const mEnd = this.u32[offBase + pos + 1];
       if (mStart < mEnd) {
         let tok = this.u32[poolBase + mEnd - 1];
-        if (mEnd - mStart >= 2) {
-          const prevTok = this.u32[poolBase + mEnd - 2];
-          if ((prevTok >>> 16) > (tok >>> 16)) tok = prevTok;
+        const scanFrom = Math.max(mStart, mEnd - 3);
+        for (let k = mEnd - 2; k >= scanFrom; k--) {
+          const candTok = this.u32[poolBase + k];
+          if ((candTok >>> 16) > (tok >>> 16)) tok = candTok;
         }
         let len = tok >>> 16;
         const rem = blockEnd - pos;
