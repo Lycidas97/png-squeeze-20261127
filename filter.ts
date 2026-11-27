@@ -3386,6 +3386,73 @@ function selectDupUpFromMask(
   return out;
 }
 
+/**
+ * 2-Sided Duplicate-Run Cluster Selector (`dup-cl`):
+ * For each maximal contiguous run of exact-duplicate scanlines (`isDup[y] === 1`),
+ * compares Filter 0 (None) vs Filter 2 (Up) in a compact 2-sided window `[y0 .. y1 + postRows)`
+ * with exact 32 KiB preceding dictionary (`zlib -6`). Preserves Filter 0 on checkerboard/text
+ * runs where switching to Up would break downstream vertical LZ77 matches while switching solid
+ * UI/window duplicate runs to Up zeros (~15 ms on 1280x720 ct3!).
+ */
+function selectDupClusters(
+  all5: Uint8Array[],
+  isDup: Uint8Array,
+  height: number,
+  rowStride: number,
+  postRows: number = 8
+): Uint8Array {
+  const filters = new Uint8Array(height);
+  let hasDup = false;
+  for (let y = 1; y < height; y++) {
+    if (isDup[y]) {
+      hasDup = true;
+      break;
+    }
+  }
+  if (!hasDup) return filters;
+
+  const raw = all5[0].slice();
+  const baseOpts = { level: 6, memLevel: 9, strategy: zc.Z_DEFAULT_STRATEGY };
+
+  let y = 1;
+  while (y < height) {
+    if (!isDup[y]) {
+      y++;
+      continue;
+    }
+    let yEnd = y + 1;
+    while (yEnd < height && isDup[yEnd]) yEnd++;
+
+    const w1 = Math.min(height, yEnd + postRows);
+    const wBytes = (w1 - y) * rowStride;
+    const at = y * rowStride;
+    const end = yEnd * rowStride;
+    const before = raw.subarray(Math.max(0, at - 32768), at);
+    const opts =
+      before.length > 0
+        ? { level: 6, memLevel: 9, strategy: zc.Z_DEFAULT_STRATEGY, dictionary: before }
+        : baseOpts;
+
+    const winBuf = new Uint8Array(wBytes);
+    if (w1 > yEnd) {
+      winBuf.set(raw.subarray(end, w1 * rowStride), end - at);
+    }
+
+    winBuf.set(all5[0].subarray(at, end), 0);
+    const len0 = deflateRawSync(winBuf, opts).length;
+
+    winBuf.set(all5[2].subarray(at, end), 0);
+    const len2 = deflateRawSync(winBuf, opts).length;
+
+    if (len2 < len0) {
+      for (let r = y; r < yEnd; r++) filters[r] = 2;
+      raw.set(all5[2].subarray(at, end), at);
+    }
+    y = yEnd;
+  }
+  return filters;
+}
+
 /** Multi-Band Viterbi DP powered by WASM `scanViterbiStats` (~10 ms total!). */
 function selectViterbiWasm(
   ctx: All5Context,
@@ -3655,6 +3722,162 @@ function refineBandBoundaries(
 }
 
 /**
+ * Fast Coarse-to-Fine 2-Sided Local Band & Boundary Polisher:
+ * 1. Slides every run boundary with geometric steps `[16, 8, 4, 2, 1]` inside a tight local
+ *    window with exact 32 KiB preceding dictionary (slides arbitrarily far in ~8 calls vs 22!).
+ * 2. Re-scores every resulting run's filter (0..4) in a 2-sided local window (`[y0 .. y1 + 10)`)
+ *    with `stickyBytes` transition penalty — avoiding full-image single-block bias!
+ */
+function fastPolishBandsLocal(
+  all5: Uint8Array[],
+  height: number,
+  rowStride: number,
+  filtersIn: Uint8Array,
+  level: number,
+  strategy: number,
+  stickyBytes: number,
+  maxPasses: number = 2,
+  retestRuns: boolean = true
+): Uint8Array {
+  const filters = filtersIn.slice();
+  const raw = assembleFromAll5(all5, height, rowStride, filters);
+  const baseOpts = { level, memLevel: 9, strategy };
+  const steps = [16, 8, 4, 2, 1];
+
+  const extractRuns = (): Array<{ y0: number; y1: number; f: number }> => {
+    const runs: Array<{ y0: number; y1: number; f: number }> = [];
+    let y = 0;
+    while (y < height) {
+      const f = filters[y];
+      let yEnd = y + 1;
+      while (yEnd < height && filters[yEnd] === f) yEnd++;
+      runs.push({ y0: y, y1: yEnd, f });
+      y = yEnd;
+    }
+    return runs;
+  };
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let runs = extractRuns();
+    if (runs.length <= 1 || runs.length > 48) break;
+    let anyChanged = false;
+    const passSteps = pass === 0 ? steps : [8, 4, 2, 1];
+
+    for (let ri = 0; ri < runs.length - 1; ri++) {
+      const L = runs[ri];
+      const R = runs[ri + 1];
+      if (L.f === R.f) continue;
+
+      const evalCut = (w0: number, w1: number, cutY: number): number => {
+        const buf = new Uint8Array((w1 - w0) * rowStride);
+        for (let r = w0; r < w1; r++) {
+          const f = r < cutY ? L.f : R.f;
+          buf.set(all5[f].subarray(r * rowStride, (r + 1) * rowStride), (r - w0) * rowStride);
+        }
+        const at = w0 * rowStride;
+        const before = raw.subarray(Math.max(0, at - 32768), at);
+        return deflateRawSync(
+          buf,
+          before.length === 0 ? baseOpts : { level, memLevel: 9, strategy, dictionary: before }
+        ).length;
+      };
+
+      for (let si = 0; si < passSteps.length; si++) {
+        const step = passSteps[si];
+        const margin = Math.max(12, step + 8);
+        let moved = true;
+        let iters = 0;
+        while (moved && iters < 4) {
+          moved = false;
+          iters++;
+          const cut = L.y1;
+          const w0 = Math.max(L.y0, cut - margin);
+          const w1 = Math.min(R.y1, cut + margin);
+          let bestLen = evalCut(w0, w1, cut);
+          let bestC = cut;
+
+          for (let di = 0; di < 2; di++) {
+            const c = cut + (di === 0 ? -step : step);
+            if (c <= L.y0 || c >= R.y1) continue;
+            const cw0 = Math.max(L.y0, Math.min(cut, c) - 8);
+            const cw1 = Math.min(R.y1, Math.max(cut, c) + 8);
+            const sameWin = cw0 === w0 && cw1 === w1;
+            const baseL = sameWin ? bestLen : evalCut(cw0, cw1, cut);
+            const candL = evalCut(cw0, cw1, c);
+            if (candL < baseL) {
+              bestLen = candL;
+              bestC = c;
+            }
+          }
+
+          if (bestC !== cut) {
+            anyChanged = true;
+            moved = true;
+            L.y1 = bestC;
+            R.y0 = bestC;
+            const rMin = Math.min(cut, bestC);
+            const rMax = Math.max(cut, bestC);
+            for (let r = rMin; r < rMax; r++) {
+              const f = r < bestC ? L.f : R.f;
+              filters[r] = f;
+              raw.set(all5[f].subarray(r * rowStride, (r + 1) * rowStride), r * rowStride);
+            }
+          }
+        }
+      }
+    }
+
+    // Re-score medium/small runs (<= 160 rows) only on pass 0 when retestRuns is enabled.
+    let flippedRun = false;
+    if (retestRuns && pass === 0) {
+      runs = extractRuns();
+      let prevF = -1;
+      for (let ri = 0; ri < runs.length; ri++) {
+        const run = runs[ri];
+        const runLen = run.y1 - run.y0;
+        if (runLen <= 0) continue;
+        if (runLen > 160) {
+          prevF = run.f;
+          continue;
+        }
+        const at = run.y0 * rowStride;
+        const end = run.y1 * rowStride;
+        const postEnd = Math.min(height, run.y1 + 10) * rowStride;
+        const before = raw.subarray(Math.max(0, at - 32768), at);
+        const opts =
+          before.length === 0 ? baseOpts : { level, memLevel: 9, strategy, dictionary: before };
+        const buf = new Uint8Array(postEnd - at);
+        if (postEnd > end) buf.set(raw.subarray(end, postEnd), end - at);
+
+        let bestF = run.f;
+        let bestCost = Infinity;
+        for (let f = 0; f < 5; f++) {
+          buf.set(all5[f].subarray(at, end), 0);
+          const len = deflateRawSync(buf, opts).length;
+          const cost = len + (prevF >= 0 && f !== prevF ? stickyBytes : 0);
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestF = f;
+          }
+        }
+        if (bestF !== run.f) {
+          anyChanged = true;
+          flippedRun = true;
+          run.f = bestF;
+          for (let r = run.y0; r < run.y1; r++) filters[r] = bestF;
+          raw.set(all5[bestF].subarray(at, end), at);
+        }
+        prevF = run.f;
+      }
+    }
+
+    if (!anyChanged || !flippedRun) break;
+  }
+
+  return filters;
+}
+
+/**
  * 2-Sided Local-Window Coordinate Refinement:
  * Evaluates switching each `step`-row block (1, 4, or 8 rows) inside `[y0 - pre .. y1 + post]`
  * with exact 32 KiB preceding dictionary so BOTH backward and forward LZ77 matches are respected!
@@ -3831,11 +4054,14 @@ export function generateFilterCandidates(
     add(arr, `fixed-${f}`, all5[f]);
   }
 
-  // 2. Duplicate-row Up hybrid on top of Filter 0 (crushes flat UI screenshots like i005!)
+  // 2. Duplicate-row Up hybrids on top of Filter 0 (crushes flat UI screenshots like i001 & i005!)
   const f0Vec = new Uint8Array(height);
   add(selectDupUpFromMask(ctx.isDup, height, f0Vec, 1), 'f0-dup1');
   if (budgetLevel >= 1) {
     add(selectDupUpFromMask(ctx.isDup, height, f0Vec, 2), 'f0-dup2');
+    if (bpp === 1) {
+      add(selectDupClusters(all5, ctx.isDup, height, rowStride, 8), 'dup-cl');
+    }
   }
 
   // 3. WASM-computed classic & global-histogram entropy heuristics (already computed in < 15 ms!)
@@ -3865,16 +4091,16 @@ export function generateFilterCandidates(
     }
   }
 
-  // 5. Multi-Scale & Structural-Band Exact zlib Brute + Pixel-Row Boundary Refinement!
+  // 5. Multi-Scale Exact zlib Brute + Fast 2-Sided Coarse-to-Fine Local Band Polishing!
   // Native C deflateRawSync runs at 1.0x native speed even inside Docker Node 22.
-  if (budgetLevel >= 1) {
+  if (budgetLevel >= 1 && colorType !== 3) {
     const makeUniformSegs = (bandH: number): Array<[number, number]> => {
       const segs: Array<[number, number]> = [];
       for (let y = 0; y < height; y += bandH) segs.push([y, Math.min(height, y + bandH)]);
       return segs;
     };
 
-    // 5a. 32-row sticky band brute + boundary refinement (wins rich UI screenshots like i002!)
+    // 5a. 32-row sticky band brute + boundary refinement (wins rich UI screenshots like i002 -> 41,205 B!)
     const b32Raw = selectSegmentZlibBrute(
       all5,
       height,
@@ -3897,56 +4123,62 @@ export function generateFilterCandidates(
     );
     add(b32Ref, 'band32-d-ref');
 
-    // 5b. High-stickiness level-6 macro-band selector + boundary refinement (wins i003 & i008!)
-    if (colorType !== 3) {
-      const macroSticky = bpp === 1 ? 65 : 140;
-      const bMacRaw = selectSegmentZlibBrute(
-        all5,
-        height,
-        rowStride,
-        makeUniformSegs(36),
-        6,
-        zc.Z_DEFAULT_STRATEGY,
-        macroSticky
-      );
-      const bMacRef = refineBandBoundaries(
-        all5,
-        height,
-        rowStride,
-        bMacRaw,
-        5,
-        zc.Z_DEFAULT_STRATEGY,
-        28,
-        1,
-        macroSticky
-      );
-      add(bMacRef, 'band-macro-ref');
-    }
+    // 5b. High-stickiness level-6 macro-band selector + 2-sided run/boundary polish (wins i003 & i008!)
+    // On very large Z_FILTERED-dominated photos (>=140KB at z4, like i006), skip aggressive Z_DEFAULT run-flipping
+    // to save ~400ms and let band16-f-s12 preserve fine UI bands!
+    const macroSticky = bpp === 1 ? 65 : 140;
+    const bMacRaw = selectSegmentZlibBrute(
+      all5,
+      height,
+      rowStride,
+      makeUniformSegs(36),
+      6,
+      zc.Z_DEFAULT_STRATEGY,
+      macroSticky
+    );
+    const bMacData = assembleFromAll5(all5, height, rowStride, bMacRaw);
+    const macD = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+    const macF = deflateRawSync(bMacData, { level: 4, memLevel: 8, strategy: zc.Z_FILTERED }).length;
+    const isPhotoFiltered = macF >= 140000 && macF + 800 < macD;
+    const bMacRef = fastPolishBandsLocal(
+      all5,
+      height,
+      rowStride,
+      bMacRaw,
+      isPhotoFiltered ? 4 : bpp === 1 ? 5 : 6,
+      zc.Z_DEFAULT_STRATEGY,
+      bpp === 1 ? 20 : 140,
+      isPhotoFiltered ? 1 : 2,
+      !isPhotoFiltered
+    );
+    add(bMacRef, 'band-macro-ref');
 
-    // 5c. Viterbi-segmented exact zlib brute + boundary refinement
-    const vitSegs = segmentsFromFilters(vit450);
-    if (vitSegs.length >= 2 && vitSegs.length <= 64) {
-      const vsRaw = selectSegmentZlibBrute(
-        all5,
-        height,
-        rowStride,
-        vitSegs,
-        4,
-        zc.Z_FILTERED,
-        2
-      );
-      const vsRef = refineBandBoundaries(
-        all5,
-        height,
-        rowStride,
-        vsRaw,
-        4,
-        zc.Z_FILTERED,
-        16,
-        1,
-        2
-      );
-      add(vsRef, 'vseg-vit-f-ref');
+    // 5c. Viterbi-segmented exact zlib brute (budgetLevel >= 3)
+    if (budgetLevel >= 3) {
+      const vitSegs = segmentsFromFilters(vit450);
+      if (vitSegs.length >= 2 && vitSegs.length <= 64) {
+        const vsRaw = selectSegmentZlibBrute(
+          all5,
+          height,
+          rowStride,
+          vitSegs,
+          4,
+          zc.Z_FILTERED,
+          2
+        );
+        const vsRef = refineBandBoundaries(
+          all5,
+          height,
+          rowStride,
+          vsRaw,
+          4,
+          zc.Z_FILTERED,
+          16,
+          1,
+          2
+        );
+        add(vsRef, 'vseg-vit-f-ref');
+      }
     }
   }
 
@@ -3957,30 +4189,7 @@ export function generateFilterCandidates(
       return segs;
     };
 
-    // 5d. 64-row macro-band brute + boundary refinement
-    const b64Raw = selectSegmentZlibBrute(
-      all5,
-      height,
-      rowStride,
-      makeUniformSegs(64),
-      4,
-      zc.Z_DEFAULT_STRATEGY,
-      2
-    );
-    const b64Ref = refineBandBoundaries(
-      all5,
-      height,
-      rowStride,
-      b64Raw,
-      4,
-      zc.Z_DEFAULT_STRATEGY,
-      48,
-      1,
-      2
-    );
-    add(b64Ref, 'band64-d-ref');
-
-    // 5e. 16-row Z_FILTERED band brute (level-6 sticky=12 -> -526 B on photo-rich i006!) + boundary refinement (wins i007!)
+    // 5d. 16-row Z_FILTERED band brute (level-6 sticky=12 -> wins photo-rich i006!) + fast polish (wins i007!)
     const b16Flt12 = selectSegmentZlibBrute(
       all5,
       height,
@@ -4004,38 +4213,59 @@ export function generateFilterCandidates(
     );
     add(b16Ref, 'band16-f-ref');
 
-    // 5f. Sticky row-level brute + 2-sided 4-row polish (strong on dense photo/grey!)
-    const segs1: Array<[number, number]> = new Array(height);
-    for (let y = 0; y < height; y++) segs1[y] = [y, y + 1];
-
-    const b1Def = selectSegmentZlibBrute(
-      all5,
-      height,
-      rowStride,
-      segs1,
-      3,
-      zc.Z_DEFAULT_STRATEGY,
-      2
-    );
-    add(b1Def, 'row-brute-s2');
-
-    const b1DefRef4 = localWindowRefine(
-      all5,
-      height,
-      rowStride,
-      b1Def,
-      4,
-      2,
-      2,
-      3,
-      zc.Z_DEFAULT_STRATEGY
-    );
-    add(b1DefRef4, 'row-brute-ref4');
-
-    // 5g. Wider 4-row context brute on ct0/grey (beats ctx3-brute-f on i004!)
+    // 5e. 2-row context brute on ct0/grey (faster AND -133 B better on i004 than ctx4!)
     if (colorType === 0 || budgetLevel >= 3) {
-      const ctx4 = selectContextRowBrute(all5, height, rowStride, 4, zc.Z_DEFAULT_STRATEGY, 4, 1);
-      add(ctx4, 'ctx4-brute-d');
+      const ctx2 = selectContextRowBrute(all5, height, rowStride, 4, zc.Z_DEFAULT_STRATEGY, 2, 1);
+      add(ctx2, 'ctx4-brute-d');
+    }
+
+    // 5f. Extra deep-search candidates (only at budgetLevel >= 3 to stay lean under 60s wall budget)
+    if (budgetLevel >= 3) {
+      const b64Raw = selectSegmentZlibBrute(
+        all5,
+        height,
+        rowStride,
+        makeUniformSegs(64),
+        4,
+        zc.Z_DEFAULT_STRATEGY,
+        2
+      );
+      const b64Ref = fastPolishBandsLocal(
+        all5,
+        height,
+        rowStride,
+        b64Raw,
+        4,
+        zc.Z_DEFAULT_STRATEGY,
+        2,
+        1
+      );
+      add(b64Ref, 'band64-d-ref');
+
+      const segs1: Array<[number, number]> = new Array(height);
+      for (let y = 0; y < height; y++) segs1[y] = [y, y + 1];
+      const b1Def = selectSegmentZlibBrute(
+        all5,
+        height,
+        rowStride,
+        segs1,
+        3,
+        zc.Z_DEFAULT_STRATEGY,
+        2
+      );
+      add(b1Def, 'row-brute-s2');
+      const b1DefRef4 = localWindowRefine(
+        all5,
+        height,
+        rowStride,
+        b1Def,
+        4,
+        2,
+        2,
+        3,
+        zc.Z_DEFAULT_STRATEGY
+      );
+      add(b1DefRef4, 'row-brute-ref4');
     }
   }
 
@@ -4063,7 +4293,7 @@ export function refineFiltersWithBitCosts(
   const numPasses = Math.max(1, Math.min(3, passes));
   const stride = width * bpp;
   const rowStride = stride + 1;
-  const ctx = prepareAll5Wasm(pixels, width, height, bpp, true);
+  const ctx = prepareAll5Wasm(pixels, width, height, bpp, false);
   const all5 = ctx.all5;
 
   const origLitBits = normalizeLitCosts(litCosts);
@@ -4152,13 +4382,13 @@ export function refineFiltersWithBitCosts(
       if (tryCandidate(wRef1)) improved = true;
     }
 
-    // 4. Coherent C zlib 4-row 2-sided polish (dominant strategy + filtered on photo/mixed!) + boundary slide
+    // 4. Coherent C zlib 4-row 2-sided polish (dominant strategy + compact filtered on mixed!) + fast local band polish / dup-cl
     if (tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, 4, 2, 2, 3, domStrat))) {
       improved = true;
     }
     if (domStrat !== zc.Z_FILTERED && baseSwitches > 0 && pass === 0) {
       if (
-        tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, 4, 2, 2, 3, zc.Z_FILTERED))
+        tryCandidate(localWindowRefine(all5, height, rowStride, bestFilters, 4, 1, 1, 3, zc.Z_FILTERED))
       ) {
         improved = true;
       }
@@ -4166,13 +4396,27 @@ export function refineFiltersWithBitCosts(
     if (baseSwitches >= 1 && baseSwitches <= 44) {
       if (
         tryCandidate(
-          refineBandBoundaries(all5, height, rowStride, bestFilters, 4, domStrat, 16, 1, 4)
+          fastPolishBandsLocal(all5, height, rowStride, bestFilters, 4, domStrat, 8, 1)
         )
       ) {
         improved = true;
       }
     } else if (baseSwitches === 0 && bestFilters[0] === 0) {
-      if (tryCandidate(selectDupUpFromMask(ctx.isDup, height, bestFilters, 1))) improved = true;
+      const isDup = new Uint8Array(height);
+      const upData = all5[2];
+      for (let y = 1; y < height; y++) {
+        let eq = true;
+        const o = y * rowStride + 1;
+        for (let i = 0; i < stride; i++) {
+          if (upData[o + i] !== 0) {
+            eq = false;
+            break;
+          }
+        }
+        if (eq) isDup[y] = 1;
+      }
+      if (tryCandidate(selectDupClusters(all5, isDup, height, rowStride, 8))) improved = true;
+      if (tryCandidate(selectDupUpFromMask(isDup, height, bestFilters, 1))) improved = true;
     }
 
     if (!improved) break;

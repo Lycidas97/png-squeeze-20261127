@@ -140,7 +140,7 @@ function compressImage(
           applyRowFilters(trialPixels, width, height, 1, winFilters, scratch);
           return deflateRawSync(scratch, { level: 4, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
         },
-        28,
+        16,
       );
       const optColor: ColorCandidate = {
         colorType: 3,
@@ -157,8 +157,8 @@ function compressImage(
     }
   }
 
-  // Refine ranking of top 5 with zlib level 6 (tracking both default & Z_FILTERED)
-  const topK = Math.min(5, pool.length);
+  // Refine ranking of top 4 with zlib level 6
+  const topK = Math.min(4, pool.length);
   for (let i = 0; i < topK; i++) {
     const item = pool[i];
     const z6 = screenWithZlib6Pair(item.data, item.color.colorType !== 3);
@@ -190,11 +190,9 @@ function compressImage(
       bestLabel = `${topZ6.label}/w-fast`;
     }
   } else {
-    // Detect large photo/alpha streams where Z_FILTERED beats Z_DEFAULT (needs Literal-First screening!)
     const isCt3 = topZ6.color.colorType === 3;
-    const isFilteredPhoto = !isCt3 && topZ6.z6Total >= 120000 && topZ6.z6Flt + 500 < topZ6.z6Def;
 
-    // Stage 1: Tight shortlist for fast WASM BT4 screening
+    // Stage 1: Tight shortlist for Phase-6 WASM fast screening (auto-handles Literal-First natively!)
     const shortlist: ScreenedCandidate[] = [];
     const shortlistKeys = new Set<string>();
     const pushShort = (c: ScreenedCandidate | undefined): void => {
@@ -204,24 +202,14 @@ function compressImage(
     };
 
     const maxShort = isCt3 ? 3 : 2;
-    if (isFilteredPhoto) {
-      const priLabel = colorCands[0].label;
-      const b16 = byLabel.get(`${priLabel}/band16-f-s12`);
-      const macro = byLabel.get(`${priLabel}/band-macro-ref`);
-      // Prefer band-macro-ref & band16-f-s12 when competitive on large Z_FILTERED photo/alpha streams
-      if (macro && macro.zFastTotal <= topZ6.zFastTotal * 1.05) pushShort(macro);
-      if (b16 && b16.zFastTotal <= topZ6.zFastTotal * 1.05) pushShort(b16);
-      if (shortlist.length < maxShort) pushShort(topRanked[0]);
-    } else {
-      pushShort(topRanked[0]);
-    }
+    pushShort(topRanked[0]);
 
     if (isCt3) {
-      // Screen ct3-edge, ct3-edge-asc, ct3-appear (fixed-0 & f0-dup1) + ct3-opt (~200ms each in Docker!)
+      // Include dup-cl (Phase 6 killer on i001 & i005!) + edge-asc/dup-cl (-4 B on i001!)
       const mustKeep = [
+        'ct3-edge-asc/dup-cl',
+        'ct3-edge/dup-cl',
         'ct3-edge/fixed-0',
-        'ct3-edge/f0-dup1',
-        'ct3-edge-asc/fixed-0',
         'ct3-opt/opt-win',
       ];
       for (let i = 0; i < mustKeep.length && shortlist.length < maxShort; i++) {
@@ -230,15 +218,23 @@ function compressImage(
           pushShort(cand);
         }
       }
-    } else if (!isFilteredPhoto) {
+    } else {
       const priLabel = colorCands[0].label;
-      // Ensure high-value structural winners are always tested (band-macro-ref on i008/i003, ctx4-brute-d on i004!)
-      const priorityLabels = [
-        `${priLabel}/band-macro-ref`,
-        `${priLabel}/ctx4-brute-d`,
-        `${priLabel}/band16-f-s12`,
-        `${priLabel}/band32-d-ref`,
-      ];
+      // Ensure top structural winners are tested: band16-f-s12 on large photos, band-macro-ref on i008/i003, ctx4-brute-d on i004
+      const priorityLabels =
+        topZ6.z6Total >= 120000
+          ? [
+              `${priLabel}/band16-f-s12`,
+              `${priLabel}/band-macro-ref`,
+              `${priLabel}/band16-f-ref`,
+            ]
+          : [
+              `${priLabel}/band-macro-ref`,
+              `${priLabel}/ctx4-brute-d`,
+              `${priLabel}/band16-f-s12`,
+              `${priLabel}/band16-f-ref`,
+              `${priLabel}/band32-d-ref`,
+            ];
       for (let i = 0; i < priorityLabels.length && shortlist.length < maxShort; i++) {
         const cand = byLabel.get(priorityLabels[i]);
         if (cand && cand.zFastTotal <= topZ6.zFastTotal * 1.06) {
@@ -252,19 +248,14 @@ function compressImage(
       }
     }
 
-    const screenOptsFor = (bpp: number): DeflateOptions => {
-      const stride = width * bpp + 1;
-      if (isFilteredPhoto) {
-        // dpIters=4 enables Stage-1 Literal-First basin so Z_FILTERED winners (band16-f-s12 / band-macro-ref) win cleanly!
-        return { level: 'fast', maxChain: 32, dpIters: 4, splitMaxBlocks: 8, stride, bpp };
-      }
-      return { level: 'fast', stride, bpp };
-    };
-
     const fastScored: FastScoredCandidate[] = [];
     for (let i = 0; i < shortlist.length; i++) {
       const cand = shortlist[i];
-      const res = deflateZlib(cand.data, screenOptsFor(cand.color.bpp));
+      const res = deflateZlib(cand.data, {
+        level: 'fast',
+        stride: width * cand.color.bpp + 1,
+        bpp: cand.color.bpp,
+      });
       const tot = res.zlib.length + cand.color.overhead;
       fastScored.push({ cand, res, total: tot });
       if (tot < bestTotal) {
@@ -276,11 +267,15 @@ function compressImage(
     }
     fastScored.sort((a, b) => a.total - b.total);
 
-    // Stage 2: Single pass of WASM 2-sided DEFLATE-feedback filter refinement (skip on ct3 fixed-0/f0-dup1 & huge Z_FILTERED photos)
+    // Stage 2: Single pass of WASM 2-sided DEFLATE-feedback filter refinement on 1 B/px non-flat images (i004/i008!)
+    // Skipped on ct3 fixed-0/f0-dup1/dup-cl & bpp>1 (band-macro-ref/band16-f-s12 already optimal; saves ~4.5s Docker!)
     const fastTop = fastScored[0];
     const skipRef =
-      (isCt3 && (fastTop.cand.label.endsWith('/fixed-0') || fastTop.cand.label.endsWith('/f0-dup1'))) ||
-      (isFilteredPhoto && fastTop.total >= 130000);
+      fastTop.cand.color.bpp > 1 ||
+      (isCt3 &&
+        (fastTop.cand.label.endsWith('/fixed-0') ||
+          fastTop.cand.label.endsWith('/f0-dup1') ||
+          fastTop.cand.label.endsWith('/dup-cl')));
     if (!skipRef && fastTop.res.litCosts !== undefined) {
       const bc = fastTop.cand.color;
       const refFilters = refineFiltersWithBitCosts(
@@ -308,7 +303,11 @@ function compressImage(
           z6Total: 0,
           z6Len: 0,
         };
-        const res = deflateZlib(refData, screenOptsFor(bc.bpp));
+        const res = deflateZlib(refData, {
+          level: 'fast',
+          stride: width * bc.bpp + 1,
+          bpp: bc.bpp,
+        });
         const tot = res.zlib.length + bc.overhead;
         fastScored.push({ cand: refItem, res, total: tot });
         if (tot < bestTotal) {
@@ -321,7 +320,7 @@ function compressImage(
       }
     }
 
-    // Stage 3: Single high-effort optimal DEFLATE pass on the winning stream (deterministic pts/B + bpp budget)
+    // Stage 3: Single high-effort Phase-6 optimal DEFLATE pass (strictly deterministic pts/B + bpp budget)
     const winner = fastScored[0];
     const winCand = winner.cand;
     const winBpp = winCand.color.bpp;
@@ -332,24 +331,16 @@ function compressImage(
 
     if (winner.total < 30000) {
       // Tier 1: Highest pts/B (i001, i005, i008: 3.1 - 6.15 pts/B)
-      finalOpts = { level: 'extreme', dpIters: 14, stride: winStride, bpp: winBpp };
-      finalTag = 'w-ext14';
+      finalOpts = { level: 'extreme', dpIters: 11, stride: winStride, bpp: winBpp };
+      finalTag = 'w-ext11';
     } else if (winBpp === 1) {
-      // Tier 2: Fast 1 B/px photo (i004 -> -1,400 B at extreme!)
-      finalOpts = { level: 'extreme', dpIters: 12, stride: winStride, bpp: winBpp };
-      finalTag = 'w-ext12';
+      // Tier 2: Fast 1 B/px grey/palette (i004)
+      finalOpts = { level: 'extreme', dpIters: 8, stride: winStride, bpp: winBpp };
+      finalTag = 'w-ext8';
     } else {
-      // Tier 3: 3/4 B/px images (i002, i003, i006, i007): exactTruncMode=1 warmup + exact final iters (~2.5-3.5s Docker each!)
-      finalOpts = {
-        level: 'medium',
-        maxChain: 256,
-        dpIters: 9,
-        splitMaxBlocks: 44,
-        multiStart: true,
-        stride: winStride,
-        bpp: winBpp,
-      };
-      finalTag = 'w-med256';
+      // Tier 3: 3/4 B/px images (i002, i003, i006, i007): Phase-6 deep(dpIters:6, splitMaxBlocks:40)
+      finalOpts = { level: 'deep', dpIters: 6, splitMaxBlocks: 40, stride: winStride, bpp: winBpp };
+      finalTag = 'w-deep6';
     }
 
     const finalRes = deflateZlib(winCand.data, finalOpts);

@@ -61,7 +61,15 @@ const PM_ACTIVE_PTR = 0x21b000; // 300 * 4 = 1,200 B (i32)
 const HUFF_IN_FREQ_PTR = 0x21c000; // 300 * 4 = 1,200 B (u32, JS helper input)
 const HUFF_OUT_LEN_PTR = 0x21d000; // 300 B (u8, JS helper output)
 
-const BASE_DATA_PTR = 0x220000; // 2,228,224 B (16-byte aligned)
+// Exact O(K^2) Global Block Partition DP scratch (K <= 128, ~166 KiB)
+const DP_PREF_LIT_PTR = 0x220000; // 129 * 286 * 4 = 147,576 B (u32)
+const DP_PREF_DIST_PTR = 0x245000; // 129 * 30 * 4 = 15,480 B (u32)
+const DP_PREF_EXTRA_PTR = 0x249000; // 129 * 4 = 516 B (u32)
+const DP_CP_BYTE_PTR = 0x249400; // 129 * 4 = 516 B (u32)
+const DP_BEST_COST_PTR = 0x249800; // 129 * 4 = 516 B (u32)
+const DP_PREV_CUT_PTR = 0x249c00; // 129 * 4 = 516 B (i32)
+
+const BASE_DATA_PTR = 0x24b000; // 2,404,352 B (16-byte aligned)
 
 const HASH4_SIZE = 131072;
 const HASH4_MASK = 0x1ffff;
@@ -169,9 +177,9 @@ function buildDeflateWasmModule(): Uint8Array {
   const mod = new WasmModule();
   mod.setMemory(512, 6144, 'memory');
 
-  // Function 0: findMatches(dataPtr, n, matchOffPtr, matchPoolPtr, maxPool, btDepth, numProbes, niceLen, bpp) -> poolUsed
+  // Function 0: findMatches(dataPtr, n, matchOffPtr, matchPoolPtr, maxPool, btDepth, numProbes, niceLen, bpp, stride) -> poolUsed
   mod.addFunc(
-    [VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32],
+    [VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32, VAL.i32],
     [VAL.i32],
     (f) => {
       const dataPtr = 0;
@@ -183,6 +191,7 @@ function buildDeflateWasmModule(): Uint8Array {
       const numProbes = 6;
       const niceLen = 7;
       const bpp = 8;
+      const stride = 9;
 
       const pos = f.local(VAL.i32);
       const rem = f.local(VAL.i32);
@@ -436,6 +445,58 @@ function buildDeflateWasmModule(): Uint8Array {
       f.end();
       f.get(probeIdx).i32Const(1).i32Add().set(probeIdx);
       f.br(0);
+      f.end();
+      f.end();
+      f.end();
+
+      // Step D: Bug-Free Non-Monotonic d = stride Preservation!
+      // Appended strictly AT THE END (only when bestLen < 258) so earlier Pareto matches keep strict len/dist monotonicity
+      // (zero prevLen corruption in dpParse, and O(1) skip in dpParse when dc(stride) >= minDistCost!).
+      f.get(stride).i32Const(1).i32GtS().if_();
+      f.get(pos).get(stride).i32GeS().if_();
+      f.get(bestLen).i32Const(258).i32LtS().if_();
+      f.get(poolIdx).get(poolLimit).i32LtS().if_();
+      f.get(pos).get(stride).i32Sub().set(cand);
+      f.get(dataPtr).get(cand).i32Add().i32Load(0, 0).i32Const(0xffffff).i32And().get(b012).i32Eq().if_();
+      f.get(stride).i32Const(1).i32Sub().set(distM1);
+      f.i32Const(1).set(steps);
+      f.get(poolIdx).get(startPoolIdx).i32GtS().if_();
+      f.get(matchPoolPtr)
+        .get(poolIdx)
+        .i32Const(1)
+        .i32Sub()
+        .i32Const(2)
+        .i32Shl()
+        .i32Add()
+        .i32Load(0, 2)
+        .i32Const(0xffff)
+        .i32And()
+        .get(distM1)
+        .i32Eq()
+        .if_();
+      f.i32Const(0).set(steps);
+      f.end();
+      f.end();
+      f.get(steps).if_();
+      f.i32Const(0).set(mLen);
+      emitMatchLenFrom(f, dataPtr, pos, cand, maxLen, mLen, diff64);
+      f.get(mLen).i32Const(3).i32GeS().if_();
+      f.get(matchPoolPtr)
+        .get(poolIdx)
+        .i32Const(2)
+        .i32Shl()
+        .i32Add()
+        .get(mLen)
+        .i32Const(16)
+        .i32Shl()
+        .get(distM1)
+        .i32Or()
+        .i32Store(0, 2);
+      f.get(poolIdx).i32Const(1).i32Add().set(poolIdx);
+      f.end();
+      f.end();
+      f.end();
+      f.end();
       f.end();
       f.end();
       f.end();
@@ -1467,8 +1528,8 @@ function buildDeflateWasmModule(): Uint8Array {
     'buildHuffLens'
   );
 
-  // Function 6: evalFastBlock(litFreqPtr, distFreqPtr, extraBits, rawLen) -> min(stored, fixed, fastDynamic) bits in WASM!
-  mod.addFunc(
+  // Function 4: evalFastBlock(litFreqPtr, distFreqPtr, extraBits, rawLen) -> min(stored, fixed, fastDynamic) bits in WASM!
+  const fnEvalFastBlock = mod.addFunc(
     [VAL.i32, VAL.i32, VAL.i32, VAL.i32],
     [VAL.i32],
     (f) => {
@@ -1791,6 +1852,149 @@ function buildDeflateWasmModule(): Uint8Array {
     'evalFastBlock'
   );
 
+  // Function 5: solveBlockPartitionDP(K, splitPenaltyBits) -> Exact O(K^2) globally optimal block partition in WASM!
+  mod.addFunc(
+    [VAL.i32, VAL.i32],
+    [VAL.i32],
+    (f) => {
+      const K = 0;
+      const splitPenalty = 1;
+
+      const j = f.local(VAL.i32);
+      const i = f.local(VAL.i32);
+      const s = f.local(VAL.i32);
+      const offJ = f.local(VAL.i32);
+      const offI = f.local(VAL.i32);
+      const dOffJ = f.local(VAL.i32);
+      const dOffI = f.local(VAL.i32);
+      const exJ = f.local(VAL.i32);
+      const byteJ = f.local(VAL.i32);
+      const bestJ = f.local(VAL.i32);
+      const bestI = f.local(VAL.i32);
+      const cand = f.local(VAL.i32);
+
+      // dp[0] = 0; prev[0] = -1
+      f.i32Const(DP_BEST_COST_PTR).i32Const(0).i32Store(0, 2);
+      f.i32Const(DP_PREV_CUT_PTR).i32Const(-1).i32Store(0, 2);
+
+      f.i32Const(1).set(j);
+      f.block();
+      f.loop();
+      f.get(j).get(K).i32GtS().brIf(1);
+
+      f.i32Const(0x7fffffff).set(bestJ);
+      f.i32Const(0).set(bestI);
+      f.get(j).i32Const(286 * 4).i32Mul().i32Const(DP_PREF_LIT_PTR).i32Add().set(offJ);
+      f.get(j).i32Const(30 * 4).i32Mul().i32Const(DP_PREF_DIST_PTR).i32Add().set(dOffJ);
+      f.i32Const(DP_PREF_EXTRA_PTR).get(j).i32Const(2).i32Shl().i32Add().i32Load(0, 2).set(exJ);
+      f.i32Const(DP_CP_BYTE_PTR).get(j).i32Const(2).i32Shl().i32Add().i32Load(0, 2).set(byteJ);
+
+      f.i32Const(0).set(i);
+      f.block();
+      f.loop();
+      f.get(i).get(j).i32GeS().brIf(1);
+
+      // Subtract prefLit[j] - prefLit[i] -> EVAL_LIT_FREQ_PTR[0..285]
+      f.get(i).i32Const(286 * 4).i32Mul().i32Const(DP_PREF_LIT_PTR).i32Add().set(offI);
+      f.i32Const(0).set(s);
+      f.block();
+      f.loop();
+      f.get(s).i32Const(286 * 4).i32GeS().brIf(1);
+      f.i32Const(EVAL_LIT_FREQ_PTR)
+        .get(s)
+        .i32Add()
+        .get(offJ)
+        .get(s)
+        .i32Add()
+        .i32Load(0, 2)
+        .get(offI)
+        .get(s)
+        .i32Add()
+        .i32Load(0, 2)
+        .i32Sub()
+        .i32Store(0, 2);
+      f.get(s).i32Const(4).i32Add().set(s);
+      f.br(0);
+      f.end();
+      f.end();
+      f.i32Const(EVAL_LIT_FREQ_PTR + 256 * 4).i32Const(1).i32Store(0, 2);
+
+      // Subtract prefDist[j] - prefDist[i] -> EVAL_DIST_FREQ_PTR[0..29]
+      f.get(i).i32Const(30 * 4).i32Mul().i32Const(DP_PREF_DIST_PTR).i32Add().set(dOffI);
+      f.i32Const(0).set(s);
+      f.block();
+      f.loop();
+      f.get(s).i32Const(30 * 4).i32GeS().brIf(1);
+      f.i32Const(EVAL_DIST_FREQ_PTR)
+        .get(s)
+        .i32Add()
+        .get(dOffJ)
+        .get(s)
+        .i32Add()
+        .i32Load(0, 2)
+        .get(dOffI)
+        .get(s)
+        .i32Add()
+        .i32Load(0, 2)
+        .i32Sub()
+        .i32Store(0, 2);
+      f.get(s).i32Const(4).i32Add().set(s);
+      f.br(0);
+      f.end();
+      f.end();
+
+      // cand = dp[i] + evalFastBlock(lit, dist, exJ - exI, byteJ - byteI) + (i > 0 ? splitPenalty : 0)
+      f.i32Const(DP_BEST_COST_PTR).get(i).i32Const(2).i32Shl().i32Add().i32Load(0, 2);
+      f.i32Const(EVAL_LIT_FREQ_PTR)
+        .i32Const(EVAL_DIST_FREQ_PTR)
+        .get(exJ)
+        .i32Const(DP_PREF_EXTRA_PTR)
+        .get(i)
+        .i32Const(2)
+        .i32Shl()
+        .i32Add()
+        .i32Load(0, 2)
+        .i32Sub()
+        .get(byteJ)
+        .i32Const(DP_CP_BYTE_PTR)
+        .get(i)
+        .i32Const(2)
+        .i32Shl()
+        .i32Add()
+        .i32Load(0, 2)
+        .i32Sub()
+        .call(fnEvalFastBlock)
+        .i32Add();
+      f.get(i).i32Const(0).i32GtS().if_(VAL.i32);
+      f.get(splitPenalty);
+      f.else_();
+      f.i32Const(0);
+      f.end();
+      f.i32Add().tee(cand);
+
+      f.get(bestJ).i32LtU().if_();
+      f.get(cand).set(bestJ);
+      f.get(i).set(bestI);
+      f.end();
+
+      f.get(i).i32Const(1).i32Add().set(i);
+      f.br(0);
+      f.end();
+      f.end();
+
+      f.i32Const(DP_BEST_COST_PTR).get(j).i32Const(2).i32Shl().i32Add().get(bestJ).i32Store(0, 2);
+      f.i32Const(DP_PREV_CUT_PTR).get(j).i32Const(2).i32Shl().i32Add().get(bestI).i32Store(0, 2);
+
+      f.get(j).i32Const(1).i32Add().set(j);
+      f.br(0);
+      f.end();
+      f.end();
+
+      f.i32Const(DP_BEST_COST_PTR).get(K).i32Const(2).i32Shl().i32Add().i32Load(0, 2);
+    },
+    'solveBlockPartitionDP'
+  );
+
   return mod.build();
 }
 
@@ -1805,7 +2009,8 @@ interface DeflateWasmExports {
     btDepth: number,
     numProbes: number,
     niceLen: number,
-    bpp: number
+    bpp: number,
+    stride: number
   ): number;
   buildCostTables(): void;
   dpParse(
@@ -1821,6 +2026,7 @@ interface DeflateWasmExports {
   ): number;
   buildHuffLens(freqPtr: number, numSyms: number, maxBits: number, outLenPtr: number): void;
   evalFastBlock(litFreqPtr: number, distFreqPtr: number, extraBits: number, rawLen: number): number;
+  solveBlockPartitionDP(K: number, splitPenaltyBits: number): number;
 }
 
 function align16(x: number): number {
@@ -1954,7 +2160,8 @@ export class DeflateWasmEngine {
       btDepth,
       numProbes,
       niceLen,
-      bpp > 1 ? bpp : 0
+      bpp > 1 ? bpp : 0,
+      stride > 1 && stride <= 32768 ? stride : 0
     );
   }
 
@@ -2003,6 +2210,36 @@ export class DeflateWasmEngine {
     return this.exports.evalFastBlock(EVAL_LIT_FREQ_PTR, EVAL_DIST_FREQ_PTR, extraBits, rawLen);
   }
 
+  // Exact O(K^2) globally optimal block partition DP completely inside WASM (K <= 128 -> ~12ms!)
+  solveBlockPartitionDP(
+    K: number,
+    litPref: Uint32Array,
+    distPref: Uint32Array,
+    extraPref: Uint32Array,
+    cpBytePos: number[],
+    splitPenaltyBits = 16
+  ): number[] {
+    this.refreshViews();
+    this.u32.set(litPref.subarray(0, (K + 1) * 286), DP_PREF_LIT_PTR >>> 2);
+    this.u32.set(distPref.subarray(0, (K + 1) * 30), DP_PREF_DIST_PTR >>> 2);
+    this.u32.set(extraPref.subarray(0, K + 1), DP_PREF_EXTRA_PTR >>> 2);
+    const bOff = DP_CP_BYTE_PTR >>> 2;
+    for (let i = 0; i <= K; i++) this.u32[bOff + i] = cpBytePos[i];
+
+    this.exports.solveBlockPartitionDP(K, splitPenaltyBits);
+
+    const prevOff = DP_PREV_CUT_PTR >>> 2;
+    const cuts: number[] = [];
+    let cur = K;
+    while (cur > 0) {
+      cuts.push(cur);
+      cur = this.i32[prevOff + cur];
+    }
+    cuts.push(0);
+    cuts.reverse();
+    return cuts;
+  }
+
   // Exact Package-Merge in WASM (~30x faster in Docker Rosetta!)
   buildHuffmanLengthsWasm(
     freqs: Uint32Array | Int32Array | Float64Array,
@@ -2049,7 +2286,11 @@ export class DeflateWasmEngine {
       const mStart = this.u32[offBase + pos];
       const mEnd = this.u32[offBase + pos + 1];
       if (mStart < mEnd) {
-        const tok = this.u32[poolBase + mEnd - 1];
+        let tok = this.u32[poolBase + mEnd - 1];
+        if (mEnd - mStart >= 2) {
+          const prevTok = this.u32[poolBase + mEnd - 2];
+          if ((prevTok >>> 16) > (tok >>> 16)) tok = prevTok;
+        }
         let len = tok >>> 16;
         const rem = blockEnd - pos;
         if (len > rem) len = rem;
